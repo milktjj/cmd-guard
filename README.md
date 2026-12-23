@@ -195,11 +195,13 @@ disabled = []         # 禁用的内置 allow 规则 id
 
 [llm]
 base_url = "http://127.0.0.1:15721/v1"
-model = "gpt-4o-mini"
-api_key_env = "CMD_GUARD_LLM_API_KEY"   # 只从环境变量读取密钥
-timeout_ms = 3000
-api_style = "openai"                    # "openai"（/v1/chat/completions）或 "anthropic"（/v1/messages）
-max_tokens = 200
+model = "deepseek-v4.1-flash-eco-1214"
+api_key_env = ""                        # 本机 15721 网关免鉴权，留空不发任何鉴权头；
+                                        # 如需鉴权改成环境变量名（密钥只从环境变量读取）
+timeout_ms = 5000
+api_style = "anthropic"                 # "openai"（/v1/chat/completions）或 "anthropic"（/v1/messages）
+max_tokens = 300
+effort = "low"                          # Anthropic 风格推理强度："" / low / medium / high / xhigh
 
 [audit]
 dir = ""              # 留空用 ~/.orca/cmd-guard
@@ -208,6 +210,8 @@ enabled = true
 
 说明：
 
+- `[llm].effort` 只能是 `""`（不发送）、`low`、`medium`、`high`、`xhigh`；其它值由 `lint`
+  报 error。`openai` 风格忽略该字段（仅 warning 提示）。
 - 自定义 `deny` 正则作用于整条命令和各拆分段；**deny 永远优先**，自定义 `allow` 不能放行
   deny 命中的命令。
 - `disabled` 里列出的内置规则 id 会被跳过（见下方规则表）。
@@ -283,9 +287,18 @@ cmd-guard lint --json
 - 请求：OpenAI 兼容 `POST <base_url>/chat/completions` 或 Anthropic 兼容
   `POST <base_url>/messages`（`base_url` 已含 `/v1` 会直接拼 `/chat/completions` 或 `/messages`）。
   系统提示要求把命令当不可信数据处理并**只返回 JSON**；用户消息带 `cwd` 和截断到 8000 字符的命令。
-- 认证：若 `api_key_env` 指向的环境变量存在且非空，则发送 `Authorization: Bearer ...`
-  （openai 风格）或 `x-api-key`（anthropic 风格）；未设置时不带鉴权头（方便本地网关）。
-- 超时：`timeout_ms`（clamp 100..120000，默认 3000ms），阻塞调用，读取响应上限 256KB。
+- 默认配置对应本机 CC Switch 15721 聚合网关（实测 Anthropic 风格）：模型
+  `deepseek-v4.1-flash-eco-1214`，`api_key_env = ""`（免鉴权），`effort = "low"`，
+  `max_tokens = 300`（模型有约 30–100 tokens 的 thinking 块，取 `content` 中 `type = "text"`
+  的块解析 JSON），`timeout_ms = 5000`。
+- Anthropic 风格且 `effort` 非空时：请求体加 `"output_config": {"effort": "<effort>"}`，
+  并加请求头 `anthropic-beta: effort-2025-11-24`；`effort` 为空时两者都不发送。
+  OpenAI 风格不使用 `effort`。
+- 认证：`api_key_env` 为空或未设置对应环境变量时不发送任何鉴权头（本机 15721 网关即此模式）；
+  非空且环境变量存在时 anthropic 风格发送 `x-api-key`，openai 风格发送
+  `Authorization: Bearer ...`。
+- 超时：`timeout_ms`（clamp 100..120000，代码默认 3000ms、示例 policy 为 5000ms），
+  阻塞调用，读取响应上限 256KB。
 - 解析：容忍 ``` 代码围栏与前后杂文本，取第一个 `{` 到最后一个 `}`；`decision` 只接受
   `allow|ask|deny`。
 - 失败（超时、连接失败、HTTP 非 2xx、响应非 JSON、输出不合法）→ 默认策略（`defaults.decision`），
@@ -358,7 +371,7 @@ cargo build --release
 - `CMD_GUARD_POLICY=/path/to/policy.toml`
 - `CMD_GUARD_AUDIT_DIR=/path/to/audit-dir`
 - `CMD_GUARD_AUDIT_DISABLE=1`
-- `CMD_GUARD_LLM_API_KEY=...`（变量名由 `[llm].api_key_env` 决定）
+- `CMD_GUARD_LLM_API_KEY=...`（仅当 `[llm].api_key_env` 设为该变量名时需要；默认留空，本机 15721 网关免鉴权）
 
 ---
 
@@ -373,8 +386,8 @@ cargo build --release
 - **policy.rs**：TOML 解析、缺省值、自定义 deny/allow、deny 优先级、禁用内置规则、非法正则
   fail-safe、`defaults.decision=allow` 退化、`lint` 各类冲突/警告。
 - **llm.rs**：stub 复核、模型不能翻 deny、allow/ask/deny、错误走默认、`llm_review=false`/
-  `base_url=""`/离线跳过、模型输出解析、本地 mock HTTP（openai/anthropic 风格、非 2xx、
-  非法响应、超时、连接拒绝）。
+  `base_url=""`/离线跳过、模型输出解析、本地 mock HTTP（openai/anthropic 风格、
+  `output_config.effort` 与 `anthropic-beta` 头、非 2xx、非法响应、超时、连接拒绝）。
 - **audit.rs**：UTC 日期换算、打码、追加/读取、轮转文件名、写失败返回错误不 panic。
 - **hook_cli.rs**：真实二进制 hook 协议（单行 JSON、非 Bash 静默、未知字段忽略、畸形输入
   fail-safe、坏 policy fail-safe、默认 deny/强制 ask）、审计字段与打码、审计失败不阻塞、
@@ -398,6 +411,7 @@ cargo build --release
 - `test` 默认离线，不会因 `llm_review=true` 发请求；需要真实模型结果请加 `--llm`。
 - 审计日期为 UTC；审计文件不做自动清理（按天轮转，需用户自行归档）。
 - 小模型提示词已声明命令是不可信数据，但模型仍可能被提示注入影响；所以 **规则 deny 一票否决**
-  且 fail-safe 绝不放行。默认 `policy.toml` 的 `[llm]` 指向本地 `15721`，如网关接口风格不同
-  请调整 `api_style` / `base_url`；模型不可用时 3s 超时后走默认策略。
+  且 fail-safe 绝不放行。默认 `policy.toml` 的 `[llm]` 指向本地 `15721`（Anthropic 风格、
+  `deepseek-v4.1-flash-eco-1214`、`effort=low`、免鉴权）；如网关接口风格不同请调整
+  `api_style` / `base_url` / `model`；模型不可用时 `timeout_ms`（默认示例 5000ms）超时后走默认策略。
 - 本期未接入 `~/.claude/settings.json`，未推远端，未发布。

@@ -293,6 +293,7 @@ fn http_reviewer_openai_style() {
         timeout_ms: 2000,
         api_style: "openai".to_string(),
         max_tokens: 50,
+        effort: String::new(),
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let out = reviewer
@@ -326,6 +327,7 @@ fn http_reviewer_anthropic_style() {
         timeout_ms: 2000,
         api_style: "anthropic".to_string(),
         max_tokens: 50,
+        effort: String::new(),
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let out = reviewer
@@ -351,6 +353,7 @@ fn http_reviewer_errors_on_bad_status_and_invalid_body() {
         timeout_ms: 2000,
         api_style: "openai".to_string(),
         max_tokens: 20,
+        effort: String::new(),
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let err = reviewer
@@ -393,6 +396,7 @@ fn http_reviewer_timeout_and_connection_refused() {
         timeout_ms: 100,
         api_style: "openai".to_string(),
         max_tokens: 20,
+        effort: String::new(),
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let start = std::time::Instant::now();
@@ -422,4 +426,110 @@ fn http_reviewer_timeout_and_connection_refused() {
             cwd: "/tmp".to_string(),
         })
         .is_err());
+}
+
+fn split_http_request(req: &str) -> (String, serde_json::Value) {
+    let (head, body) = req.split_once("\r\n\r\n").expect("request has headers/body");
+    let json: serde_json::Value = serde_json::from_str(body).expect("request body is JSON");
+    (head.to_ascii_lowercase(), json)
+}
+
+#[test]
+fn http_reviewer_anthropic_effort_low_sets_output_config_and_beta_header() {
+    let body = serde_json::json!({
+        "content": [
+            {"type": "thinking", "thinking": "hmm"},
+            {"type": "text", "text": "{\"decision\":\"ask\",\"reason\":\"needs review\"}"}
+        ]
+    })
+    .to_string();
+    let server = MockServer::start(200, body, 0);
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "deepseek-v4.1-flash-eco-1214".to_string(),
+        api_key_env: String::new(),
+        timeout_ms: 2000,
+        api_style: "anthropic".to_string(),
+        max_tokens: 300,
+        effort: "low".to_string(),
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let out = reviewer
+        .review(&ReviewRequest {
+            command: "npm install".to_string(),
+            cwd: "/tmp/proj".to_string(),
+        })
+        .expect("review ok");
+    assert_eq!(out.decision, Decision::Ask);
+    assert_eq!(out.reason, "needs review");
+    let req = server.join();
+    let (head, json) = split_http_request(&req);
+    assert!(req.starts_with("POST /v1/messages "), "{}", req);
+    assert!(head.contains("anthropic-version: 2023-06-01"), "{}", head);
+    assert!(head.contains("anthropic-beta: effort-2025-11-24"), "{}", head);
+    assert!(!head.contains("x-api-key"), "无 key 时不应发送 x-api-key: {}", head);
+    assert!(!head.contains("authorization:"), "无 key 时不应发送 Authorization: {}", head);
+    assert_eq!(json["model"], "deepseek-v4.1-flash-eco-1214");
+    assert_eq!(json["max_tokens"], 300);
+    assert_eq!(json["output_config"]["effort"], "low");
+    assert!(json.get("temperature").is_none());
+}
+
+#[test]
+fn http_reviewer_anthropic_without_effort_omits_output_config_and_beta() {
+    let body = serde_json::json!({
+        "content": [{"type": "text", "text": "{\"decision\":\"allow\",\"reason\":\"ok\"}"}]
+    })
+    .to_string();
+    let server = MockServer::start(200, body, 0);
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "some-model".to_string(),
+        api_key_env: String::new(),
+        timeout_ms: 2000,
+        api_style: "anthropic".to_string(),
+        max_tokens: 100,
+        effort: String::new(),
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let out = reviewer
+        .review(&ReviewRequest {
+            command: "ls".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .expect("review ok");
+    assert_eq!(out.decision, Decision::Allow);
+    let req = server.join();
+    let (head, json) = split_http_request(&req);
+    assert!(head.contains("anthropic-version: 2023-06-01"), "{}", head);
+    assert!(!head.contains("anthropic-beta"), "{}", head);
+    assert!(json.get("output_config").is_none(), "{}", json);
+}
+
+#[test]
+fn http_reviewer_openai_ignores_effort() {
+    let server = MockServer::start(200, openai_body("allow", "safe"), 0);
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "gpt-test".to_string(),
+        api_key_env: String::new(),
+        timeout_ms: 2000,
+        api_style: "openai".to_string(),
+        max_tokens: 64,
+        effort: "low".to_string(),
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let out = reviewer
+        .review(&ReviewRequest {
+            command: "ls".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .expect("review ok");
+    assert_eq!(out.decision, Decision::Allow);
+    let req = server.join();
+    let (head, json) = split_http_request(&req);
+    assert!(req.starts_with("POST /v1/chat/completions "), "{}", req);
+    assert!(!head.contains("anthropic-beta"), "{}", head);
+    assert!(json.get("output_config").is_none(), "{}", json);
+    assert_eq!(json["temperature"], 0);
 }

@@ -35,6 +35,7 @@ api_key_env = "MY_KEY_ENV"
 timeout_ms = 1234
 api_style = "anthropic"
 max_tokens = 99
+effort = "low"
 
 [audit]
 dir = "/tmp/audit-x"
@@ -57,8 +58,13 @@ foo = "bar"
     assert_eq!(p.llm.timeout_ms, 1234);
     assert_eq!(p.llm.api_style, "anthropic");
     assert_eq!(p.llm.max_tokens, 99);
+    assert_eq!(p.llm.effort, "low");
     assert_eq!(p.audit.dir, "/tmp/audit-x");
     assert!(!p.audit.enabled);
+
+    // 旧 policy 无 effort 字段时默认空字符串
+    let old = Policy::from_toml_str("[llm]\nbase_url = \"http://127.0.0.1:1/v1\"\n").unwrap();
+    assert_eq!(old.llm.effort, "");
 }
 
 #[test]
@@ -318,4 +324,44 @@ fn load_policy_explicit_path_and_missing() {
     // 显式路径优先于环境变量
     let resolved = resolve_policy_path(Some(Path::new("/tmp/zzz.toml")));
     assert_eq!(resolved.as_deref(), Some(Path::new("/tmp/zzz.toml")));
+}
+
+#[test]
+fn lint_validates_effort_values() {
+    for good in ["", "low", "medium", "high", "xhigh"] {
+        let p = Policy::from_toml_str(&format!(
+            "[llm]\nbase_url = \"http://127.0.0.1:15721/v1\"\napi_style = \"anthropic\"\neffort = \"{}\"\n",
+            good
+        ))
+        .unwrap();
+        let r = lint_policy(&p, None);
+        assert!(
+            !r.errors.iter().any(|e| e.contains("effort")),
+            "effort={:?} should be accepted, errors={:?}",
+            good,
+            r.errors
+        );
+    }
+    for bad in ["minimal", "LOW", "max", "turbo"] {
+        let p = Policy::from_toml_str(&format!(
+            "[llm]\nbase_url = \"http://127.0.0.1:15721/v1\"\napi_style = \"anthropic\"\neffort = \"{}\"\n",
+            bad
+        ))
+        .unwrap();
+        let r = lint_policy(&p, None);
+        assert!(
+            r.errors.iter().any(|e| e.contains("effort")),
+            "effort={:?} should be rejected, errors={:?}",
+            bad,
+            r.errors
+        );
+    }
+    // effort 在 openai 风格下仅 warning，不报 error
+    let p = Policy::from_toml_str(
+        "[llm]\nbase_url = \"http://127.0.0.1:15721/v1\"\napi_style = \"openai\"\neffort = \"low\"\n",
+    )
+    .unwrap();
+    let r = lint_policy(&p, None);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(r.warnings.iter().any(|w| w.contains("effort")), "{:?}", r.warnings);
 }

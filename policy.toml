@@ -40,18 +40,26 @@ patterns = []
 disabled = []
 
 [llm]
-# 小模型复核接口。支持 OpenAI 兼容（/v1/chat/completions）与 Anthropic 兼容（/v1/messages）。
-# 本地 CC Switch 网关地址示例；如接口风格不同请改 api_style 或 base_url。
+# 小模型复核接口。本地 15721 是 CC Switch 聚合网关，实测为 Anthropic 风格
+# （POST /v1/messages，仅需 anthropic-version 头，不需要 API key）。
+# 如需 OpenAI 兼容接口：api_style = "openai"，base_url 指向对应 /v1。
 # 设为空字符串 "" 即关闭模型调用（直接走默认策略）。
 base_url = "http://127.0.0.1:15721/v1"
-model = "gpt-4o-mini"
+model = "deepseek-v4.1-flash-eco-1214"
 # API key 只从环境变量读取，禁止把密钥写进本文件。
-api_key_env = "CMD_GUARD_LLM_API_KEY"
-# 短超时（毫秒）；超时/异常/非法输出一律走 defaults.decision。
-timeout_ms = 3000
+# 本机 15721 网关无需鉴权，所以留空（不发送任何鉴权头）；
+# 如网关需要鉴权，改成环境变量名（例如 "CMD_GUARD_LLM_API_KEY"）并在环境里设置。
+api_key_env = ""
+# 超时（毫秒）；模型实测 0.4–0.8s（含 thinking 块），5000ms 留足余量。
+# 超时/异常/非法输出一律走 defaults.decision，绝不放行。
+timeout_ms = 5000
 # "openai" 或 "anthropic"
-api_style = "openai"
-max_tokens = 200
+api_style = "anthropic"
+# 模型有 thinking 块（约 30–100 tokens），300 足够容纳 thinking + 文本 JSON。
+max_tokens = 300
+# Anthropic 风格推理强度（output_config.effort + anthropic-beta: effort-2025-11-24）。
+# 可选 ""（不发送）/ "low" / "medium" / "high" / "xhigh"；openai 风格忽略此字段。
+effort = "low"
 
 [audit]
 # 审计日志目录；留空使用 ~/.orca/cmd-guard。

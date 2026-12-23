@@ -58,6 +58,9 @@ pub struct LlmConfig {
     /// `openai`（/chat/completions）或 `anthropic`（/messages）。
     pub api_style: String,
     pub max_tokens: u32,
+    /// Anthropic 风格推理强度（`output_config.effort`）：空字符串表示不发送，
+    /// 可选 `low` / `medium` / `high` / `xhigh`。
+    pub effort: String,
 }
 
 impl Default for LlmConfig {
@@ -69,6 +72,7 @@ impl Default for LlmConfig {
             timeout_ms: 3000,
             api_style: "openai".to_string(),
             max_tokens: 200,
+            effort: String::new(),
         }
     }
 }
@@ -544,6 +548,21 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
                 policy.llm.api_key_env
             ));
         }
+    }
+
+    // effort 校验（与 base_url 是否配置无关）
+    let effort = policy.llm.effort.trim();
+    if !matches!(effort, "" | "low" | "medium" | "high" | "xhigh") {
+        report.errors.push(format!(
+            "[llm].effort 只能为空或 low/medium/high/xhigh，当前为 `{}`",
+            policy.llm.effort
+        ));
+    }
+    if !effort.is_empty() && policy.llm.api_style.trim() != "anthropic" {
+        report.warnings.push(format!(
+            "[llm].effort = \"{}\" 仅在 api_style = \"anthropic\" 时生效（当前 api_style = \"{}\"）",
+            effort, policy.llm.api_style
+        ));
     }
 
     // 编译正则

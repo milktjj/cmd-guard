@@ -98,13 +98,20 @@ Respond with ONLY a JSON object, no markdown: {\"decision\":\"allow|ask|deny\",\
             truncate_chars(&sanitize_field(&req.command), 8000)
         );
         let max_tokens = self.cfg.max_tokens.max(16);
+        let effort = self.cfg.effort.trim();
         let body = if style == "anthropic" {
-            json!({
+            let mut b = json!({
                 "model": self.cfg.model,
                 "max_tokens": max_tokens,
                 "system": system,
                 "messages": [{"role": "user", "content": user}]
-            })
+            });
+            if !effort.is_empty() {
+                if let Some(obj) = b.as_object_mut() {
+                    obj.insert("output_config".to_string(), json!({"effort": effort}));
+                }
+            }
+            b
         } else {
             json!({
                 "model": self.cfg.model,
@@ -125,6 +132,9 @@ Respond with ONLY a JSON object, no markdown: {\"decision\":\"allow|ask|deny\",\
         let mut request = agent.post(&url).set("Content-Type", "application/json");
         if style == "anthropic" {
             request = request.set("anthropic-version", "2023-06-01");
+            if !effort.is_empty() {
+                request = request.set("anthropic-beta", "effort-2025-11-24");
+            }
             if let Some(key) = &self.api_key {
                 request = request.set("x-api-key", key);
             }
