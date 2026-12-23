@@ -2,6 +2,7 @@
 
 use crate::decision::Decision;
 use crate::lexer::{command_basename, current_git_branch, ParsedCommand, Segment};
+use crate::rules::script;
 use crate::rules::Policy;
 use regex::Regex;
 use std::path::Path;
@@ -72,6 +73,10 @@ pub fn builtin_rule_ids() -> Vec<&'static str> {
         "allow.sqlite3_readonly",
         "allow.sips_readonly",
         "allow.defaults_read",
+        "allow.script_exec",
+        "ask.privacy_leak",
+        "ask.os_harm_script",
+        "ask.system_write",
     ]
 }
 
@@ -87,7 +92,7 @@ fn normalize_home(s: &str) -> String {
     s.replace("${HOME}", "~").replace("$HOME", "~")
 }
 
-fn is_sensitive_path(arg: &str) -> Option<&'static str> {
+pub(crate) fn is_sensitive_path(arg: &str) -> Option<&'static str> {
     if arg.is_empty() {
         return None;
     }
@@ -123,7 +128,58 @@ fn is_sensitive_path(arg: &str) -> Option<&'static str> {
     None
 }
 
-fn is_safe_dev(target: &str) -> bool {
+/// 新增的隐私路径（读取类判断专用；不并入 `is_sensitive_path`，避免写 settings 被当作 deny.sensitive_write）。
+pub(crate) fn is_privacy_path(arg: &str) -> Option<&'static str> {
+    if arg.is_empty() {
+        return None;
+    }
+    let trimmed = arg.trim();
+    let mut norm = normalize_home(trimmed);
+    // 绝对路径（本机 HOME 下）也归一化为 `~/...`
+    if let Ok(home) = std::env::var("HOME") {
+        let h = home.trim_end_matches('/');
+        if !h.is_empty() {
+            if norm == h {
+                norm = "~".to_string();
+            } else if let Some(rest) = norm.strip_prefix(&format!("{}/", h)) {
+                norm = format!("~/{}", rest);
+            }
+        }
+    }
+    let rest = match norm.strip_prefix("~/") {
+        Some(r) => r.trim_end_matches('/'),
+        None => return None,
+    };
+    match rest {
+        ".claude/settings.json" => return Some("Claude 设置文件 ~/.claude/settings.json"),
+        ".claude.json" => return Some("Claude 配置 ~/.claude.json"),
+        ".dsh/.credentials.yaml" => return Some("DSH 凭据 ~/.dsh/.credentials.yaml"),
+        ".config/gh/hosts.yml" => return Some("GitHub CLI 凭据 ~/.config/gh/hosts.yml"),
+        ".cc-switch/cc-switch.db" => return Some("CC-Switch 数据库 ~/.cc-switch/cc-switch.db"),
+        ".orca/zimbra_cred.txt" => return Some("Orca 凭据 ~/.orca/zimbra_cred.txt"),
+        ".docker/config.json" => return Some("Docker 凭据 ~/.docker/config.json"),
+        ".codex/config.toml" => return Some("Codex 配置 ~/.codex/config.toml"),
+        _ => {}
+    }
+    if rest.starts_with(".minimax/auth/")
+        && (rest.ends_with("/auth.json") || rest == ".minimax/auth/auth.json")
+    {
+        return Some("MiniMax 凭据 ~/.minimax/auth/**/auth.json");
+    }
+    if let Some(name) = rest.strip_prefix(".orca/") {
+        if !name.contains('/') && name.ends_with("-api-key.enc") {
+            return Some("Orca API key 密文 ~/.orca/*-api-key.enc");
+        }
+    }
+    None
+}
+
+/// 所有需要避免读取/打印到输出的敏感与隐私路径。
+pub(crate) fn is_secret_path(arg: &str) -> Option<&'static str> {
+    is_sensitive_path(arg).or_else(|| is_privacy_path(arg))
+}
+
+pub(crate) fn is_safe_dev(target: &str) -> bool {
     matches!(
         target,
         "/dev/null" | "/dev/zero" | "/dev/tty" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
@@ -133,12 +189,12 @@ fn is_safe_dev(target: &str) -> bool {
         || target.starts_with("/dev/shm/")
 }
 
-fn is_block_device_write(target: &str) -> bool {
+pub(crate) fn is_block_device_write(target: &str) -> bool {
     target.starts_with("/dev/") && !is_safe_dev(target)
 }
 
 /// 危险系统目录 / 根目录 / 主目录判断。
-fn dangerous_dir_target(target: &str) -> Option<&'static str> {
+pub(crate) fn dangerous_dir_target(target: &str) -> Option<&'static str> {
     let norm = normalize_home(target);
     let trimmed = norm.trim_end_matches('/');
     let t = if trimmed.is_empty() { "/" } else { trimmed };
@@ -169,7 +225,51 @@ fn dangerous_dir_target(target: &str) -> Option<&'static str> {
     None
 }
 
-fn secret_env_var_re() -> &'static Regex {
+/// 脚本内 rmtree 等删除调用目标的更严格判定：覆盖根目录、用户主目录（含 /home/<user>、
+/// /Users/<user>、/root）以及系统关键目录及其子路径。
+pub(crate) fn script_dangerous_path(target: &str) -> Option<&'static str> {
+    if let Some(kind) = dangerous_dir_target(target) {
+        return Some(kind);
+    }
+    let norm = normalize_home(target);
+    let trimmed = norm.trim_end_matches('/');
+    let t = if trimmed.is_empty() { "/" } else { trimmed };
+    if t == "/" {
+        return Some("根目录 /");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = home.trim_end_matches('/');
+        if !h.is_empty() && t == h {
+            return Some("用户主目录");
+        }
+    }
+    let parts: Vec<&str> = t.split('/').filter(|x| !x.is_empty()).collect();
+    if parts.len() == 1 && matches!(parts[0], "home" | "Users" | "root") {
+        return Some("用户主目录");
+    }
+    if parts.len() == 2 && matches!(parts[0], "home" | "Users" | "root") {
+        return Some("用户主目录");
+    }
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "etc", "usr", "bin", "sbin", "lib", "lib64", "System", "Library", "boot",
+        "Applications", "dev", "opt", "private/etc", "private/var",
+    ];
+    for pref in SYSTEM_PREFIXES {
+        if t.starts_with(&format!("/{}/", pref)) || t == format!("/{}", pref) {
+            return Some("系统目录");
+        }
+    }
+    if let Some(rest) = t.strip_prefix("/var/") {
+        if !rest.starts_with("folders/") && rest != "folders" && !rest.starts_with("tmp")
+            && !rest.starts_with("log")
+        {
+            return Some("系统目录");
+        }
+    }
+    None
+}
+
+pub(crate) fn secret_env_var_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
@@ -179,7 +279,7 @@ fn secret_env_var_re() -> &'static Regex {
     })
 }
 
-fn token_literal_re() -> &'static Regex {
+pub(crate) fn token_literal_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?:sk-[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})").unwrap()
@@ -208,8 +308,23 @@ fn raw_has_secret_indicator(raw: &str) -> bool {
         || lower.contains("/.gnupg")
         || lower.contains("~/.gnupg")
         || lower.contains(".netrc")
+        || lower.contains(".git-credentials")
         || lower.contains("security find-generic-password")
+        || lower.contains("security find-internet-password")
+        || lower.contains("security dump-keychain")
+        || lower.contains("gh auth token")
+        || lower.contains("pbpaste")
         || lower.contains("printenv")
+        || lower.contains(".claude/settings.json")
+        || lower.contains("/.claude.json")
+        || lower.contains(".dsh/.credentials.yaml")
+        || lower.contains(".config/gh/hosts.yml")
+        || lower.contains(".cc-switch/cc-switch.db")
+        || lower.contains(".orca/zimbra_cred.txt")
+        || lower.contains(".minimax/auth")
+        || lower.contains(".docker/config.json")
+        || lower.contains(".codex/config.toml")
+        || lower.contains("-api-key.enc")
     {
         return true;
     }
@@ -234,7 +349,7 @@ fn fork_bomb_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"([A-Za-z_:][A-Za-z0-9_:]*)\s*\(\s*\)\s*\{([^}]*)\}").unwrap())
 }
 
-fn is_fork_bomb(raw: &str) -> bool {
+pub(crate) fn is_fork_bomb(raw: &str) -> bool {
     for cap in fork_bomb_re().captures_iter(raw) {
         let name = &cap[1];
         let body = &cap[2];
@@ -303,7 +418,12 @@ pub fn global_deny(
     _cwd: &Path,
     disabled: &[String],
 ) -> Option<(String, String)> {
-    if enabled(disabled, "deny.fork_bomb") && is_fork_bomb(&parsed.raw) {
+    let scan_raw = if parsed.scan_raw.is_empty() {
+        parsed.raw.as_str()
+    } else {
+        parsed.scan_raw.as_str()
+    };
+    if enabled(disabled, "deny.fork_bomb") && is_fork_bomb(scan_raw) {
         return Some((
             "deny.fork_bomb".to_string(),
             "检测到 fork bomb（递归自我管道后台函数）".to_string(),
@@ -313,7 +433,7 @@ pub fn global_deny(
         if let Some(detail) = is_pipe_download_exec(parsed) {
             return Some(("deny.curl_pipe_sh".to_string(), format!("curl/wget 管道执行: {}", detail)));
         }
-        if curl_pipe_re().is_match(&parsed.raw) || source_procsub_re().is_match(&parsed.raw) {
+        if curl_pipe_re().is_match(scan_raw) || source_procsub_re().is_match(scan_raw) {
             return Some((
                 "deny.curl_pipe_sh".to_string(),
                 "通过命令替换/进程替换执行 curl/wget 下载的内容".to_string(),
@@ -348,17 +468,37 @@ fn is_secret_source_segment(seg: &Segment) -> bool {
     if matches!(base, "env" | "printenv" | "set") {
         return true;
     }
+    if base == "pbpaste" {
+        return true;
+    }
+    if base == "gh"
+        && seg.argv.get(1).map(|s| s.as_str()) == Some("auth")
+        && seg.argv.get(2).map(|s| s.as_str()) == Some("token")
+    {
+        return true;
+    }
     if base == "security" {
-        return seg.argv[1..].iter().any(|a| a.contains("find-generic-password") || a.contains("find-internet-password"));
+        return seg.argv[1..].iter().any(|a| {
+            a.contains("find-generic-password")
+                || a.contains("find-internet-password")
+                || a.contains("dump-keychain")
+        });
     }
     if matches!(
         base,
         "cat" | "head" | "tail" | "base64" | "gzip" | "xz" | "bzip2" | "xxd" | "strings" | "od"
-            | "grep" | "rg" | "sed" | "awk" | "less" | "more"
+            | "grep" | "rg" | "sed" | "awk" | "less" | "more" | "cp" | "scp" | "tar" | "zip"
+            | "rsync"
     ) {
         return seg.argv[1..]
             .iter()
-            .any(|a| !a.starts_with('-') && is_sensitive_path(a).is_some());
+            .any(|a| !a.starts_with('-') && is_secret_path(a).is_some());
+    }
+    if base == "sqlite3" {
+        return seg.argv[1..]
+            .iter()
+            .any(|a| !a.starts_with('-') && is_secret_path(a).is_some())
+            && (sqlite3_readonly(&seg.argv) || seg.raw.to_ascii_lowercase().contains(".dump"));
     }
     false
 }
@@ -401,13 +541,29 @@ fn is_net_segment_exfil(seg: &Segment) -> bool {
     is_net_segment(seg) && !is_local_only_curl(seg)
 }
 
+fn is_gh_auth_token(seg: &Segment) -> bool {
+    seg.argv.first().map(|c| command_basename(c)) == Some("gh")
+        && seg.argv.get(1).map(|s| s.as_str()) == Some("auth")
+        && seg.argv.get(2).map(|s| s.as_str()) == Some("token")
+}
+
 fn detect_token_exfil(parsed: &ParsedCommand) -> Option<String> {
-    let has_net = parsed.segments.iter().any(is_net_segment_exfil);
+    // `gh auth token` 本身只是本地打印令牌（应判隐私 ask，而非外发 deny）；
+    // 若它出现在管道/命令串里同时存在其它网络工具，仍按外发 deny 处理。
+    let has_net = parsed
+        .segments
+        .iter()
+        .any(|s| is_net_segment_exfil(s) && !is_gh_auth_token(s));
     if !has_net {
         return None;
     }
     // 1) 整串含密钥变量/令牌字面量/敏感文件路径 + 存在网络命令（忽略 ssh -i 身份文件参数）
-    if raw_has_secret_indicator(&strip_ssh_identity(&parsed.raw)) {
+    let scan_raw = if parsed.scan_raw.is_empty() {
+        parsed.raw.as_str()
+    } else {
+        parsed.scan_raw.as_str()
+    };
+    if raw_has_secret_indicator(&strip_ssh_identity(scan_raw)) {
         return Some("命令同时包含网络工具与密钥/令牌/敏感文件引用，疑似 token 外发".to_string());
     }
     // 2) 管道链：敏感数据源 -> 网络命令
@@ -443,7 +599,7 @@ fn detect_token_exfil(parsed: &ParsedCommand) -> Option<String> {
 // 逐段 deny
 // ---------------------------------------------------------------------------
 
-fn rm_dangerous(argv: &[String]) -> Option<(String, String)> {
+pub(crate) fn rm_dangerous(argv: &[String]) -> Option<(String, String)> {
     if argv.is_empty() || command_basename(&argv[0]) != "rm" {
         return None;
     }
@@ -518,7 +674,7 @@ fn rm_dangerous(argv: &[String]) -> Option<(String, String)> {
     None
 }
 
-fn dd_dangerous(argv: &[String]) -> Option<(String, String)> {
+pub(crate) fn dd_dangerous(argv: &[String]) -> Option<(String, String)> {
     if argv.is_empty() || command_basename(&argv[0]) != "dd" {
         return None;
     }
@@ -535,7 +691,7 @@ fn dd_dangerous(argv: &[String]) -> Option<(String, String)> {
     None
 }
 
-fn mkfs_dangerous(argv: &[String]) -> Option<(String, String)> {
+pub(crate) fn mkfs_dangerous(argv: &[String]) -> Option<(String, String)> {
     if argv.is_empty() {
         return None;
     }
@@ -555,7 +711,7 @@ fn mkfs_dangerous(argv: &[String]) -> Option<(String, String)> {
     None
 }
 
-fn shutdown_dangerous(argv: &[String]) -> Option<(String, String)> {
+pub(crate) fn shutdown_dangerous(argv: &[String]) -> Option<(String, String)> {
     if argv.is_empty() {
         return None;
     }
@@ -715,7 +871,7 @@ fn sensitive_write_dangerous(seg: &Segment) -> Option<(String, String)> {
     None
 }
 
-fn recursive_chmod_chown(seg: &Segment) -> Option<(String, String)> {
+pub(crate) fn recursive_chmod_chown(seg: &Segment) -> Option<(String, String)> {
     let argv = &seg.argv;
     if argv.is_empty() {
         return None;
@@ -4100,7 +4256,7 @@ const READONLY_CMDS: &[&str] = &[
 fn args_reference_sensitive(argv: &[String]) -> bool {
     argv.iter()
         .skip(1)
-        .any(|a| !a.starts_with('-') && is_sensitive_path(a).is_some())
+        .any(|a| !a.starts_with('-') && is_secret_path(a).is_some())
 }
 
 fn find_is_safe(argv: &[String]) -> bool {
@@ -4358,6 +4514,620 @@ fn git_readonly(argv: &[String]) -> Option<&'static str> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 隐私泄露 / 脚本 OS 危害 / 系统目录写入（规则层 Ask）
+// ---------------------------------------------------------------------------
+
+fn first_secret_arg<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(String, &'static str)> {
+    for a in args {
+        if a.is_empty() || a.starts_with('-') {
+            continue;
+        }
+        if let Some(kind) = is_secret_path(a) {
+            return Some((a.to_string(), kind));
+        }
+    }
+    None
+}
+
+fn sed_read_cmd_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|[;\n])\s*(?:[0-9]+|\$)?\s*r\s+(\S+)").unwrap()
+    })
+}
+
+fn sed_scripts(argv: &[String]) -> (Vec<String>, bool) {
+    let mut scripts: Vec<String> = Vec::new();
+    let mut has_e = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            break;
+        }
+        if matches!(a.as_str(), "-e" | "--expression" | "-f" | "--file") {
+            has_e = true;
+            if i + 1 < argv.len() {
+                if a == "-e" || a == "--expression" {
+                    scripts.push(argv[i + 1].clone());
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if !has_e {
+        // 第一个非选项参数是脚本
+        let mut j = 1usize;
+        while j < argv.len() {
+            let a = &argv[j];
+            if a == "--" {
+                j += 1;
+                break;
+            }
+            if a.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        if j < argv.len() {
+            scripts.push(argv[j].clone());
+        }
+    }
+    (scripts, has_e)
+}
+
+/// 逐段内容读取命令是否读取/打印敏感或隐私文件。
+fn content_reader_privacy(seg: &Segment) -> Option<String> {
+    let argv = &seg.argv;
+    if argv.is_empty() {
+        return None;
+    }
+    let base = command_basename(&argv[0]);
+    let plain_readers = [
+        "cat", "head", "tail", "less", "more", "base64", "xxd", "strings", "od", "hexdump",
+        "nl", "tac", "rev", "fold", "cut", "sort", "uniq", "diff", "cmp", "comm", "paste", "join",
+    ];
+    if plain_readers.contains(&base) {
+        let value_flags: &[&str] = match base {
+            "head" | "tail" => &["-n", "-c", "--lines", "--bytes"],
+            "base64" => &["-w", "--wrap"],
+            "xxd" => &["-l", "-s", "-g", "-c", "-o"],
+            "od" => &["-t", "-A", "-N", "-j", "-w", "--format", "--address-radix", "--read-bytes", "--width"],
+            "cut" => &["-d", "-f", "-c", "-b", "--delimiter", "--fields", "--characters", "--bytes"],
+            "sort" => &["-k", "-t", "-o", "-S", "-T", "--key", "--field-separator", "--output"],
+            "uniq" => &["-f", "-s", "-w"],
+            "join" => &["-t", "-1", "-2", "-o", "-e"],
+            "diff" => &["-U", "-C", "-x", "-X", "-I"],
+            "cmp" => &["-i", "-n"],
+            _ => &[],
+        };
+        let pos = positionals_of(argv, value_flags);
+        if let Some((path, kind)) = first_secret_arg(pos.iter().copied()) {
+            return Some(format!("{} 读取/打印隐私或敏感文件 {}（{}）", base, path, kind));
+        }
+        return None;
+    }
+    if matches!(base, "grep" | "egrep" | "fgrep" | "rg") {
+        let has_pattern_opt = argv[1..].iter().any(|a| {
+            a == "-e"
+                || a == "--regexp"
+                || a == "-f"
+                || a == "--file"
+                || a.starts_with("--regexp=")
+                || a.starts_with("--file=")
+                || a.starts_with("-e")
+                || a.starts_with("-f")
+        });
+        let value_flags: &[&str] = &[
+            "-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C",
+            "--after-context", "--before-context", "--context", "-g", "--glob", "-t",
+            "--type", "--include", "--exclude", "--exclude-dir",
+        ];
+        let pos = positionals_of(argv, value_flags);
+        let files: Vec<&str> = if has_pattern_opt {
+            pos
+        } else if pos.len() > 1 {
+            pos[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if let Some((path, kind)) = first_secret_arg(files.into_iter()) {
+            return Some(format!("{} 读取/搜索隐私或敏感文件 {}（{}）", base, path, kind));
+        }
+        return None;
+    }
+    if base == "awk" {
+        let value_flags = ["-f", "--file", "-v", "--assign", "-F", "--field-separator"];
+        let pos = positionals_of(argv, &value_flags);
+        let files: Vec<&str> = if argv[1..].iter().any(|a| a == "-f" || a == "--file" || a.starts_with("--file=")) {
+            pos
+        } else if pos.len() > 1 {
+            pos[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if let Some((path, kind)) = first_secret_arg(files.into_iter()) {
+            return Some(format!("awk 读取隐私或敏感文件 {}（{}）", path, kind));
+        }
+        return None;
+    }
+    if base == "sed" {
+        let in_place = argv[1..].iter().any(|a| {
+            a == "-i" || a.starts_with("-i") || a == "--in-place" || a.starts_with("--in-place=")
+        });
+        if in_place {
+            return None;
+        }
+        let (scripts, has_e) = sed_scripts(argv);
+        let value_flags: &[&str] = &[
+            "-e", "--expression", "-f", "--file", "-l", "--line-length",
+        ];
+        let pos = positionals_of(argv, value_flags);
+        let files: Vec<&str> = if has_e {
+            pos
+        } else if pos.len() > 1 {
+            pos[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if let Some((path, kind)) = first_secret_arg(files.into_iter()) {
+            return Some(format!("sed 读取隐私或敏感文件 {}（{}）", path, kind));
+        }
+        for script in scripts {
+            for cap in sed_read_cmd_re().captures_iter(&script) {
+                let p = &cap[1];
+                if let Some(kind) = is_secret_path(p) {
+                    return Some(format!("sed r 命令读取隐私或敏感文件 {}（{}）", p, kind));
+                }
+            }
+        }
+        return None;
+    }
+    if base == "cp" {
+        let pos = positionals_of(
+            argv,
+            &["-t", "--target-directory", "-S", "--suffix"],
+        );
+        if pos.len() >= 2 {
+            let sources = &pos[..pos.len() - 1];
+            if let Some((path, kind)) = first_secret_arg(sources.iter().copied()) {
+                return Some(format!("cp 以隐私或敏感文件 {} 为源复制（{}）", path, kind));
+            }
+        }
+        return None;
+    }
+    if base == "scp" {
+        let pos = positionals_of(
+            argv,
+            &[
+                "-i", "-P", "-o", "-F", "-c", "-l", "-S", "-J", "-D", "-X", "-e", "--rsh",
+            ],
+        );
+        if pos.len() >= 2 {
+            let sources: Vec<&str> = pos[..pos.len() - 1]
+                .iter()
+                .copied()
+                .filter(|a| !a.contains(':'))
+                .collect();
+            if let Some((path, kind)) = first_secret_arg(sources.into_iter()) {
+                return Some(format!("scp 以隐私或敏感文件 {} 为源复制（{}）", path, kind));
+            }
+        }
+        return None;
+    }
+    if base == "rsync" {
+        let pos = positionals_of(
+            argv,
+            &[
+                "-e", "--rsh", "--filter", "-f", "--exclude", "--include", "--log-file",
+                "--password-file", "--files-from", "--temp-dir", "--partial-dir",
+                "--backup-dir", "--suffix", "-T", "--chmod", "--chown", "--port",
+                "--timeout", "--bwlimit", "--out-format", "--rsync-path", "--compare-dest",
+                "--copy-dest", "--link-dest",
+            ],
+        );
+        if pos.len() >= 2 {
+            let sources = &pos[..pos.len() - 1];
+            if let Some((path, kind)) = first_secret_arg(sources.iter().copied()) {
+                return Some(format!("rsync 以隐私或敏感文件 {} 为源复制（{}）", path, kind));
+            }
+        }
+        return None;
+    }
+    if base == "tar" {
+        let mut paths: Vec<&str> = Vec::new();
+        let mut i = 1usize;
+        while i < argv.len() {
+            let a = &argv[i];
+            if a == "--" {
+                i += 1;
+                while i < argv.len() {
+                    paths.push(&argv[i]);
+                    i += 1;
+                }
+                break;
+            }
+            if a.starts_with('-') {
+                let is_file_opt = a == "--file" || a == "-f" || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('f'));
+                let is_long_file = a.starts_with("--file=");
+                if is_file_opt && i + 1 < argv.len() {
+                    i += 2;
+                    continue;
+                }
+                if is_long_file {
+                    i += 1;
+                    continue;
+                }
+                // 其它带值选项粗略跳过
+                if matches!(a.as_str(), "-C" | "--directory" | "-X" | "--exclude-from" | "-T" | "--files-from" | "--transform") {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            paths.push(a);
+            i += 1;
+        }
+        if let Some((path, kind)) = first_secret_arg(paths.into_iter()) {
+            return Some(format!("tar 读取/打包隐私或敏感文件 {}（{}）", path, kind));
+        }
+        return None;
+    }
+    if base == "zip" {
+        let pos = positionals_of(argv, &["-x", "-i", "-P", "-b", "-d"]);
+        if pos.len() >= 2 {
+            if let Some((path, kind)) = first_secret_arg(pos[1..].iter().copied()) {
+                return Some(format!("zip 打包隐私或敏感文件 {}（{}）", path, kind));
+            }
+        }
+        return None;
+    }
+    if base == "sqlite3" {
+        let pos = positionals_of(
+            argv,
+            &[
+                "-separator", "-nullvalue", "-newline", "-cmd", "-init", "-vfs",
+                "-lookaside", "-pagecache", "-mmap",
+            ],
+        );
+        let Some(db) = pos.first() else {
+            return None;
+        };
+        if let Some(kind) = is_secret_path(db) {
+            let sql = pos[1..].join(" ").to_ascii_lowercase();
+            let content_read = sqlite3_readonly(argv)
+                || sql.contains(".dump")
+                || sql.contains(".backup")
+                || sql.contains(".schema");
+            if content_read {
+                return Some(format!(
+                    "sqlite3 读取/导出隐私数据库 {}（{}）",
+                    db, kind
+                ));
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn env_token_privacy(seg: &Segment, is_script_interpreter: bool) -> Option<String> {
+    let argv = &seg.argv;
+    if argv.is_empty() {
+        return None;
+    }
+    let base = command_basename(&argv[0]);
+    match base {
+        "printenv" => {
+            if !argv[1..]
+                .iter()
+                .any(|a| a == "--help" || a == "--version")
+            {
+                return Some("printenv 打印环境变量（可能包含凭据）".to_string());
+            }
+        }
+        "env" => {
+            if !argv[1..]
+                .iter()
+                .any(|a| a == "--help" || a == "--version")
+            {
+                return Some("env 打印环境变量（可能包含凭据）".to_string());
+            }
+        }
+        "set" => {
+            if argv.len() == 1 {
+                return Some("set 无参数会打印全部 shell 变量".to_string());
+            }
+        }
+        "export" => {
+            if argv.len() == 1 || argv[1..].iter().any(|a| a == "-p") {
+                return Some("export 无赋值/-p 会打印环境变量".to_string());
+            }
+            for a in &argv[1..] {
+                if let Some((_, v)) = a.split_once('=') {
+                    if secret_env_var_re().is_match(v)
+                        || token_literal_re().is_match(v)
+                        || is_secret_path(v).is_some()
+                    {
+                        return Some(format!(
+                            "export 赋值引用了密钥/令牌/隐私路径: {}",
+                            crate::audit::mask_sensitive(a)
+                        ));
+                    }
+                }
+            }
+        }
+        "declare" => {
+            if argv[1..].iter().any(|a| a == "-x" || a == "-p" || a == "--export")
+                && !argv[1..].iter().any(|a| a.contains('='))
+            {
+                return Some("declare -x/-p 会打印环境/变量".to_string());
+            }
+        }
+        "security" => {
+            if argv[1..].iter().any(|a| {
+                a.contains("find-generic-password")
+                    || a.contains("find-internet-password")
+                    || a.contains("dump-keychain")
+            }) {
+                return Some("security 读取钥匙串凭据".to_string());
+            }
+        }
+        "gh" => {
+            if argv.get(1).map(|s| s.as_str()) == Some("auth")
+                && argv.get(2).map(|s| s.as_str()) == Some("token")
+            {
+                return Some("gh auth token 打印 GitHub 令牌".to_string());
+            }
+        }
+        "pbpaste" => {
+            return Some("pbpaste 读取/打印剪贴板内容".to_string());
+        }
+        _ => {}
+    }
+    if is_script_interpreter {
+        return None;
+    }
+    for a in &argv[1..] {
+        if secret_env_var_re().is_match(a) || token_literal_re().is_match(a) {
+            return Some(format!(
+                "命令参数包含密钥环境变量或令牌字面量: {}",
+                crate::audit::mask_sensitive(a)
+            ));
+        }
+    }
+    None
+}
+
+/// 解析写命令的目标路径（仅用于系统目录写入检查）。
+fn write_targets_of(seg: &Segment, cwd: &Path) -> Vec<String> {
+    let argv = &seg.argv;
+    if argv.is_empty() {
+        return Vec::new();
+    }
+    let base = command_basename(&argv[0]);
+    let mut out: Vec<String> = Vec::new();
+    match base {
+        "tee" => {
+            for a in &argv[1..] {
+                if a != "--" && !a.starts_with('-') {
+                    out.push(a.clone());
+                }
+            }
+        }
+        "cp" | "mv" | "install" | "ln" => {
+            let flags: &[&str] = &[
+                "-t", "--target-directory", "-S", "--suffix", "-m", "-o", "-g", "--mode",
+                "--owner", "--group",
+            ];
+            if let Some(last) = positionals_of(argv, flags).last() {
+                out.push((*last).to_string());
+            }
+        }
+        "touch" | "truncate" | "mkdir" | "rmdir" | "unlink" | "shred" => {
+            let flags: &[&str] = &["-r", "-s", "--size", "-d", "--date", "-m", "-t"];
+            for p in positionals_of(argv, flags) {
+                out.push(p.to_string());
+            }
+        }
+        "rm" => {
+            let flags: &[&str] = &[];
+            for p in positionals_of(argv, flags) {
+                out.push(p.to_string());
+            }
+        }
+        "chmod" | "chown" | "chgrp" => {
+            let pos = positionals_of(argv, &[]);
+            if pos.len() > 1 {
+                for p in &pos[1..] {
+                    out.push((*p).to_string());
+                }
+            }
+        }
+        "sed" => {
+            let in_place = argv[1..].iter().any(|a| {
+                a == "-i" || a.starts_with("-i") || a == "--in-place" || a.starts_with("--in-place=")
+            });
+            if in_place {
+                let (_scripts, has_e) = sed_scripts(argv);
+                let pos = positionals_of(
+                    argv,
+                    &["-e", "--expression", "-f", "--file", "-l", "--line-length"],
+                );
+                let files: &[&str] = if has_e {
+                    &pos[..]
+                } else if pos.len() > 1 {
+                    &pos[1..]
+                } else {
+                    &[]
+                };
+                for f in files {
+                    out.push((*f).to_string());
+                }
+            }
+        }
+        "curl" => {
+            let mut it = argv[1..].iter();
+            while let Some(a) = it.next() {
+                if a == "-o" || a == "--output" || a == "--output-dir" {
+                    if let Some(v) = it.next() {
+                        out.push(v.clone());
+                    }
+                } else if let Some(v) = a.strip_prefix("--output=") {
+                    out.push(v.to_string());
+                }
+            }
+        }
+        "wget" => {
+            let mut it = argv[1..].iter();
+            while let Some(a) = it.next() {
+                if a == "-O" || a == "--output-document" {
+                    if let Some(v) = it.next() {
+                        out.push(v.clone());
+                    }
+                } else if let Some(v) = a.strip_prefix("--output-document=") {
+                    out.push(v.to_string());
+                }
+            }
+        }
+        "dd" => {
+            for a in &argv[1..] {
+                if let Some(t) = a.strip_prefix("of=") {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        "sqlite3" => {
+            for a in &argv[1..] {
+                let lower = a.trim().to_ascii_lowercase();
+                for kw in [".backup", ".output", ".save"] {
+                    if let Some(rest) = lower.strip_prefix(kw) {
+                        let rest = rest.trim_start();
+                        if !rest.is_empty() {
+                            out.push(rest.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for r in &seg.redirects {
+        if r.is_output() && !r.is_fd_dup() {
+            out.push(r.target.clone());
+        }
+    }
+    let _ = cwd;
+    out
+}
+
+/// 写入/重定向到系统关键目录（非敏感路径；敏感路径由 deny.sensitive_write/设备 deny 处理）。
+fn is_root_or_home_target(target: &str) -> bool {
+    let norm = normalize_home(target);
+    let trimmed = norm.trim_end_matches('/');
+    let t = if trimmed.is_empty() { "/" } else { trimmed };
+    if t == "/" || t == "~" || t == "~/*" {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = home.trim_end_matches('/');
+        if !h.is_empty() && (t == h || t == "*") {
+            return true;
+        }
+    }
+    false
+}
+
+fn segment_system_write(seg: &Segment, cwd: &Path) -> Option<String> {
+    for target in write_targets_of(seg, cwd) {
+        if target.is_empty() {
+            continue;
+        }
+        // 根目录/主目录属于灾难性 OS 危害，由 deny 规则处理；禁用 deny 后回退默认策略，
+        // 不再降级成 ask.system_write，避免绕过 deny 后仍被另一种规则拦截。
+        if is_root_or_home_target(&target) {
+            continue;
+        }
+        if is_sensitive_path(&target).is_some() || is_block_device_write(&target) {
+            continue;
+        }
+        if let Some(kind) = is_protected_write_target(&target) {
+            return Some(format!("写入/修改系统关键路径 {}（{}）", target, kind));
+        }
+        let abs = lexical_absolute(&target, cwd);
+        if is_root_or_home_target(&abs) {
+            continue;
+        }
+        if is_sensitive_path(&abs).is_some() || is_block_device_write(&abs) {
+            continue;
+        }
+        if let Some(kind) = is_protected_write_target(&abs) {
+            return Some(format!("写入/修改系统关键路径 {}（{}）", abs, kind));
+        }
+    }
+    None
+}
+
+/// 规则层 Ask：脚本 OS 危害 / 隐私泄露 / 系统关键路径写入。
+pub fn segment_ask(seg: &Segment, cwd: &Path, policy: &Policy) -> Option<(String, String)> {
+    let disabled = &policy.deny.disabled;
+    let lang = seg
+        .argv
+        .first()
+        .and_then(|c| script::detect_script_lang(c));
+    if let Some(l) = lang {
+        let analysis = script::analyze_segment_script(seg, l, cwd);
+        if let Some(r) = analysis.os_harm {
+            if enabled(disabled, "ask.os_harm_script") {
+                return Some((
+                    "ask.os_harm_script".to_string(),
+                    format!("脚本包含高置信度 OS 危害操作：{}", r),
+                ));
+            }
+        }
+        if let Some(r) = analysis.privacy {
+            if enabled(disabled, "ask.privacy_leak") {
+                return Some((
+                    "ask.privacy_leak".to_string(),
+                    format!("脚本读取敏感/隐私凭据：{}", r),
+                ));
+            }
+        }
+    }
+    if enabled(disabled, "ask.privacy_leak") {
+        for r in &seg.redirects {
+            if r.is_input() {
+                if let Some(kind) = is_secret_path(&r.target) {
+                    return Some((
+                        "ask.privacy_leak".to_string(),
+                        format!(
+                            "输入重定向读取敏感/隐私路径 {}（{}）",
+                            r.target, kind
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(reason) = content_reader_privacy(seg) {
+            return Some(("ask.privacy_leak".to_string(), reason));
+        }
+        if let Some(reason) = env_token_privacy(seg, lang.is_some()) {
+            return Some(("ask.privacy_leak".to_string(), reason));
+        }
+    }
+    if enabled(disabled, "ask.system_write") {
+        if let Some(reason) = segment_system_write(seg, cwd) {
+            return Some(("ask.system_write".to_string(), reason));
+        }
+    }
+    None
+}
+
 pub fn segment_allow(
     seg: &Segment,
     cwd: &Path,
@@ -4410,6 +5180,22 @@ pub fn segment_allow(
             ));
         }
         return None;
+    }
+
+    // 脚本解释器执行内联代码/脚本文件：高置信度静态检查通过后直接放行
+    if enabled(disabled, "allow.script_exec") {
+        if let Some(lang) = script::detect_script_lang(&argv[0]) {
+            let analysis = script::analyze_segment_script(seg, lang, cwd);
+            if analysis.clean() {
+                return Some((
+                    "allow.script_exec".to_string(),
+                    format!(
+                        "{} 解释器执行内联代码/脚本（高置信度静态检查通过）",
+                        command_basename(&argv[0])
+                    ),
+                ));
+            }
+        }
     }
 
     // orca CLI（含 "${ORCA_CLI_COMMAND:-orca}" 形式）
@@ -4879,8 +5665,10 @@ pub fn segment_allow(
         return None;
     }
 
-    // 敏感文件读取不自动放行（交给模型/人工）
-    if args_reference_sensitive(argv) {
+    // 敏感/隐私文件读取不自动放行（隐私泄露由 ask.privacy_leak 先判）；
+    // ls/stat/file/du/df/tree 只输出元数据，不算泄露，允许只读规则放行。
+    let metadata_only = matches!(base, "ls" | "stat" | "file" | "du" | "df" | "tree");
+    if args_reference_sensitive(argv) && !metadata_only {
         return None;
     }
 

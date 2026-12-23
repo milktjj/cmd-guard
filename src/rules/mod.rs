@@ -1,6 +1,7 @@
 //! 规则模型、policy.toml 加载、匹配引擎与 lint。
 
 pub mod bash;
+pub mod script;
 
 use crate::decision::Decision;
 use crate::lexer::ParsedCommand;
@@ -28,7 +29,7 @@ pub struct RuleSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
-    /// 规则未决且模型不可用/失败时的默认结论：`ask`（默认）或 `deny`。
+    /// 规则未决且模型不可用/失败时的默认结论：`allow`（默认）、`ask` 或 `deny`。
     pub decision: Decision,
     /// 是否在规则未决时调用小模型复核。
     pub llm_review: bool,
@@ -41,7 +42,7 @@ pub struct Defaults {
 impl Default for Defaults {
     fn default() -> Self {
         Defaults {
-            decision: Decision::Ask,
+            decision: Decision::Allow,
             llm_review: true,
             bash_only: true,
             allow_in_git_project: true,
@@ -123,12 +124,9 @@ impl Policy {
         Policy::from_toml_str(&text)
     }
 
-    /// 运行期默认结论：绝不允许默认放行（若配置成 allow 则退化为 ask）。
+    /// 运行期默认结论：直接使用 `[defaults].decision`（默认 allow）。
     pub fn default_decision(&self) -> Decision {
-        match self.defaults.decision {
-            Decision::Deny => Decision::Deny,
-            _ => Decision::Ask,
-        }
+        self.defaults.decision
     }
 
     /// 编译自定义规则；非法正则返回 Err（调用方应 fail-safe）。
@@ -323,7 +321,7 @@ pub(crate) fn evaluate_rules_inner(
             parse_failed,
         });
     }
-    if let Some((rule, reason)) = custom_deny_hit(&patterns, &parsed.raw) {
+    if let Some((rule, reason)) = custom_deny_hit(&patterns, &parsed.scan_raw) {
         return Ok(RuleEvaluation {
             decision: Some(Decision::Deny),
             rule: Some(rule),
@@ -383,7 +381,31 @@ pub(crate) fn evaluate_rules_inner(
         });
     }
 
-    // 3) 解析失败：绝不判 allow（交给上层走 fail-safe）。
+    // 2.7) 逐段 Ask（隐私泄露 / 脚本高置信度 OS 危害 / 系统关键路径写入）。
+    // 必须位于 git_project 与所有 allow 规则之前：git 项目里读取凭据也必须询问。
+    let mut ask_hit: Option<(usize, String, String)> = None;
+    for (i, seg) in parsed.segments.iter().enumerate() {
+        // 即使前面 allow 规则候选命中，也必须再跑 Ask 规则（隐私泄露优先于所有 allow）。
+        if let Some((rule, reason)) = bash::segment_ask(seg, cwd, policy) {
+            seg_verdicts[i].decision = Some(Decision::Ask);
+            seg_verdicts[i].rule = Some(rule.clone());
+            seg_verdicts[i].reason = reason.clone();
+            if ask_hit.is_none() {
+                ask_hit = Some((i, rule, reason));
+            }
+        }
+    }
+    if let Some((_idx, rule, reason)) = ask_hit {
+        return Ok(RuleEvaluation {
+            decision: Some(Decision::Ask),
+            rule: Some(rule),
+            reason,
+            segments: seg_verdicts,
+            parse_failed,
+        });
+    }
+
+    // 3) 解析失败：deny/ask 规则仍生效；无规则结论时交给上层走 LLM/默认策略。
     if parse_failed {
         for (i, seg) in parsed.segments.iter().enumerate() {
             let _ = seg;
@@ -399,7 +421,7 @@ pub(crate) fn evaluate_rules_inner(
     }
 
     // 4) 自定义 allow 全文命中：在所有 deny 检查通过后允许整条命令。
-    if let Some((rule, reason)) = custom_allow_hit(&patterns, &parsed.raw) {
+    if let Some((rule, reason)) = custom_allow_hit(&patterns, &parsed.scan_raw) {
         for v in seg_verdicts.iter_mut() {
             v.decision = Some(Decision::Allow);
             v.rule = Some(rule.clone());
@@ -561,14 +583,8 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
         ..Default::default()
     };
 
-    // defaults
-    match policy.defaults.decision {
-        Decision::Allow => report.errors.push(
-            "defaults.decision = \"allow\" 不允许：默认策略只能是 ask 或 deny，运行时会退化为 ask"
-                .to_string(),
-        ),
-        _ => {}
-    }
+    // defaults：decision 允许 allow（默认）/ ask / deny。allow 时请在了解风险的前提下使用：
+    // 规则未决、解析失败、模型不可用/失败都会直接放行。
     if policy.defaults.llm_review && policy.llm.base_url.trim().is_empty() {
         report.warnings.push(
             "defaults.llm_review = true 但 [llm].base_url 为空：规则未决时将直接走默认策略，不调用模型"

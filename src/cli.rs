@@ -92,9 +92,11 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
         Ok(v) => v,
         Err(e) => {
             let default_policy = Policy::default();
+            // policy 加载失败属于配置 fail-safe：始终询问，不随默认策略放宽。
+            let decision = Decision::Ask;
             let reason = format!(
                 "{}：policy 加载失败（fail-safe）: {}",
-                default_policy.default_decision().label_zh(),
+                decision.label_zh(),
                 e
             );
             let mut entry = AuditEntry::new(
@@ -102,7 +104,7 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
                 "",
                 "",
                 "",
-                default_policy.default_decision(),
+                decision,
                 Source::Failsafe,
                 None,
                 &reason,
@@ -110,7 +112,7 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
             );
             let _ = audit::append_entry(&default_policy, &entry);
             entry.ts = String::new();
-            let out = HookOutput::new(default_policy.default_decision(), reason);
+            let out = HookOutput::new(decision, reason);
             println!("{}", out.to_json_line());
             return 0;
         }
@@ -190,7 +192,8 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
 }
 
 fn emit_failsafe(policy: &Policy, tool_name: &str, reason: &str, elapsed_ms: u64) {
-    let decision = policy.default_decision();
+    // 畸形事件/协议错误：固定 ask，防止事件损坏被默认 allow 放过。
+    let decision = Decision::Ask;
     let reason = format!("{}：{}", decision.label_zh(), reason);
     let entry = AuditEntry::new(
         "",

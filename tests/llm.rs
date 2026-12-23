@@ -120,7 +120,7 @@ fn reviewer_error_falls_back_to_default_policy() {
     let (r, calls, _) = stub(Err("timeout".to_string()));
     let p = policy_with_llm();
     let v = evaluate("mystery-bin --flag", Path::new("/tmp"), &p, Some(&r), true);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.source, Source::Default);
     assert!(v.llm_used);
     assert!(v.reason.contains("模型复核失败"), "{}", v.reason);
@@ -148,7 +148,7 @@ fn reviewer_skipped_when_disabled_offline_or_no_base_url() {
     p.defaults.llm_review = false;
     let (r, calls, _) = stub(ok());
     let v = evaluate("mystery-bin --flag", Path::new("/tmp"), &p, Some(&r), true);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.source, Source::Default);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -156,14 +156,14 @@ fn reviewer_skipped_when_disabled_offline_or_no_base_url() {
     let p2 = Policy::default();
     let (r, calls, _) = stub(ok());
     let v = evaluate("mystery-bin --flag", Path::new("/tmp"), &p2, Some(&r), true);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // allow_llm = false（例如 test 子命令默认离线）
     let p3 = policy_with_llm();
     let (r, calls, _) = stub(ok());
     let v = evaluate("mystery-bin --flag", Path::new("/tmp"), &p3, Some(&r), false);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.source, Source::Default);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -713,9 +713,20 @@ fn http_reviewer_prompt_contains_owner_header_and_permissive_policy() {
         req
     );
     assert!(req.contains("请帮我运行 frobnicate --flag 处理数据"), "{}", req);
-    for kw in ["permissive", "package install", "ssh remote", "network attacks", "curl | sh"] {
-        assert!(req.contains(kw), "宽松系统提示缺少关键词 {}: {}", kw, req);
+    for kw in [
+        "operating system",
+        "privacy",
+        "credential",
+        "python",
+        "ssh remote",
+        "deny",
+        "ask",
+        "allow",
+        "When uncertain, choose allow",
+    ] {
+        assert!(req.contains(kw), "新系统提示缺少关键词 {}: {}", kw, req);
     }
+    assert!(!req.contains("using a permissive policy"), "不应再使用旧宽松措辞: {}", req);
     assert!(req.contains("Simplified Chinese") && req.contains("简体中文"));
 }
 

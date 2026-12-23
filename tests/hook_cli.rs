@@ -98,22 +98,22 @@ fn hook_allow_and_deny_protocol() {
 }
 
 #[test]
-fn hook_default_ask_for_undecided() {
-    let dir = temp_dir("hook-ask");
+fn hook_default_allow_for_undecided() {
+    let dir = temp_dir("hook-allow");
     let policy = write_policy(&dir, OFFLINE_POLICY);
-    let audit = temp_dir("hook-ask-audit");
+    let audit = temp_dir("hook-allow-audit");
     let out = run_hook(&hook_event("mystery-bin --flag", "s-ask"), &policy, &audit);
     assert_eq!(out.status, 0);
     let v = parse_hook_stdout(&out.stdout);
-    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
     assert!(reason.contains("默认策略"), "{}", reason);
-    assert!(reason.starts_with("询问："), "{}", reason);
-    assert!(reason.contains("走默认策略（询问）"), "{}", reason);
+    assert!(reason.starts_with("允许："), "{}", reason);
+    assert!(reason.contains("走默认策略（允许）"), "{}", reason);
     let entries = read_audit_lines(&audit);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["source"], "default");
-    assert_eq!(entries[0]["decision"], "ask");
+    assert_eq!(entries[0]["decision"], "allow");
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn hook_default_decision_deny_and_allow_coercion() {
     let v = parse_hook_stdout(&out.stdout);
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
 
-    // defaults.decision = "allow" 被强制退化为 ask
+    // defaults.decision = "allow" 合法且生效
     let dir2 = temp_dir("hook-allow-coerce");
     let allow_policy = write_policy(
         &dir2,
@@ -248,7 +248,14 @@ fn hook_default_decision_deny_and_allow_coercion() {
     let audit2 = temp_dir("hook-allow-coerce-audit");
     let out = run_hook(&hook_event("mystery-bin --flag", "s"), &allow_policy, &audit2);
     let v = parse_hook_stdout(&out.stdout);
-    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+
+    // 解析失败在默认 allow 策略下走默认策略 allow（离线无模型）
+    let out = run_hook(&hook_event("ls \"unclosed", "s2"), &allow_policy, &audit2);
+    let v = parse_hook_stdout(&out.stdout);
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    let entries = read_audit_lines(&audit2);
+    assert_eq!(entries[1]["source"], "failsafe");
 }
 
 #[test]
@@ -290,7 +297,7 @@ fn audit_entries_fields_and_masking() {
     assert_eq!(entries[1]["decision"], "allow");
     assert_eq!(entries[1]["source"], "rule");
     assert_eq!(entries[1]["rule"], "allow.readonly");
-    assert_eq!(entries[2]["decision"], "ask");
+    assert_eq!(entries[2]["decision"], "allow");
     assert_eq!(entries[2]["source"], "default");
 }
 
@@ -333,7 +340,7 @@ fn test_subcommand_outputs() {
     assert_eq!(out.status, 0);
     assert!(out.stdout.contains("命令: mystery-bin --flag"), "{}", out.stdout);
     assert!(out.stdout.contains("工作目录: /tmp/xyz"), "{}", out.stdout);
-    assert!(out.stdout.contains("判定: 询问"), "{}", out.stdout);
+    assert!(out.stdout.contains("判定: 允许"), "{}", out.stdout);
     assert!(out.stdout.contains("来源: 默认策略"), "{}", out.stdout);
     assert!(out.stdout.contains("理由: "), "{}", out.stdout);
     assert!(out.stdout.contains("调用模型: 否"), "{}", out.stdout);
@@ -359,7 +366,7 @@ fn test_subcommand_outputs() {
         None,
     );
     let v: Value = serde_json::from_str(&out.stdout).unwrap();
-    assert_eq!(v["decision"], "ask");
+    assert_eq!(v["decision"], "allow");
     assert_eq!(v["source"], "default");
 
     // 无命令参数 → 用法错误
@@ -421,8 +428,7 @@ fn stats_and_last_subcommands() {
     assert!(out.stdout.contains("按来源:"), "{}", out.stdout);
     assert!(out.stdout.contains("命中规则排行:"), "{}", out.stdout);
     assert!(out.stdout.contains("拒绝: 1"), "{}", out.stdout);
-    assert!(out.stdout.contains("允许: 1"), "{}", out.stdout);
-    assert!(out.stdout.contains("询问: 1"), "{}", out.stdout);
+    assert!(out.stdout.contains("允许: 2"), "{}", out.stdout);
     assert!(out.stdout.contains("规则: 2"), "{}", out.stdout);
     assert!(out.stdout.contains("默认策略: 1"), "{}", out.stdout);
     assert!(out.stdout.contains("deny.rm_rf_root"), "{}", out.stdout);
@@ -430,9 +436,9 @@ fn stats_and_last_subcommands() {
     let out = run_bin(&["stats", "--dir", &audit_s, "--json"], None, &envs, None);
     let v: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(v["total"], 3);
-    assert_eq!(v["by_decision"]["allow"], 1);
+    assert_eq!(v["by_decision"]["allow"], 2);
     assert_eq!(v["by_decision"]["deny"], 1);
-    assert_eq!(v["by_decision"]["ask"], 1);
+    assert!(v["by_decision"]["ask"].is_null() || v["by_decision"]["ask"] == 0);
 
     let out = run_bin(&["last", "1", "--dir", &audit_s, "--json"], None, &envs, None);
     let v: Value = serde_json::from_str(&out.stdout).unwrap();

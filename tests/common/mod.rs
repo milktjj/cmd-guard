@@ -82,7 +82,7 @@ pub fn run_bin(args: &[&str], stdin: Option<&str>, envs: &[(&str, &str)], cwd: O
 /// 最小离线 policy：不配置 LLM base_url。
 pub const OFFLINE_POLICY: &str = r#"
 [defaults]
-decision = "ask"
+decision = "allow"
 llm_review = true
 bash_only = true
 

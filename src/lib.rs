@@ -41,12 +41,12 @@ impl Verdict {
     }
 }
 
-/// 三级判定：规则层 → 未决时小模型复核（可选）→ 默认策略。
+/// 三级判定：规则层（OS 危害 deny / 隐私泄露 ask）→ 未决时小模型复核（可选）→ 默认策略（默认 allow）。
 ///
 /// 保证：
-/// - 规则 deny 一票否决，模型无法翻案；
-/// - 任何解析失败 / policy 错误 / 内部异常都走 fail-safe，绝不返回 allow；
-/// - 只有规则层全部段 allow 时才直接 allow；模型仅在规则未决时参与。
+/// - 规则 deny/ask 一票否决，模型无法翻案；
+/// - 策略加载失败 / 畸形事件 / 规则内部异常走 fail-safe ask；
+/// - 规则未决、解析失败、模型失败/超时/离线均按默认策略（默认 allow）处理。
 pub fn evaluate(
     command: &str,
     cwd: &Path,
@@ -73,42 +73,17 @@ pub fn evaluate_with_owner_messages(
     let eval = match rules::evaluate_rules(&parsed, policy, cwd) {
         Ok(e) => e,
         Err(e) => {
-            let mut v = Verdict::failsafe(
+            // 配置/协议/规则内部异常属于 fail-safe，保持询问，不随默认策略放宽。
+            return Verdict::failsafe(
                 format!("策略/规则内部错误（fail-safe）: {}", e),
                 start.elapsed().as_millis() as u64,
             );
-            v.decision = policy.default_decision();
-            return v;
         }
     };
 
     let elapsed = |s: &Instant| s.elapsed().as_millis() as u64;
 
-    // 解析失败：即使规则层部分命中 allow 也不允许放行；deny 仍然生效。
-    if eval.parse_failed {
-        let rule_deny = eval.decision == Some(Decision::Deny);
-        let decision = if rule_deny {
-            Decision::Deny
-        } else {
-            policy.default_decision()
-        };
-        let source = if rule_deny {
-            Source::Rule
-        } else {
-            Source::Failsafe
-        };
-        return Verdict {
-            decision,
-            source,
-            rule: eval.rule,
-            reason: eval.reason,
-            elapsed_ms: elapsed(&start),
-            segments: eval.segments,
-            llm_used: false,
-            parse_errors: parsed.errors,
-        };
-    }
-
+    // 规则层已有明确结论（deny / ask / allow，包括 parse_failed 下命中的 deny/ask）直接返回。
     if let Some(dec) = eval.decision {
         return Verdict {
             decision: dec,
@@ -121,6 +96,9 @@ pub fn evaluate_with_owner_messages(
             parse_errors: parsed.errors,
         };
     }
+
+    // parse_failed 不再直接 fail-safe ask：deny/ask 规则已生效；否则仍可走模型，
+    // 模型不可用/失败时回退到 default_decision()（默认 allow）。
 
     // 规则未决 → 可选小模型复核
     let want_llm = allow_llm
@@ -161,7 +139,8 @@ pub fn evaluate_with_owner_messages(
                         policy.default_decision().label_zh(),
                         crate::audit::mask_sensitive(&e)
                     );
-                    return default_verdict(&eval, policy, reason, elapsed(&start), true, &parsed);
+                    let source = if eval.parse_failed { Source::Failsafe } else { Source::Default };
+                    return default_verdict(&eval, policy, reason, elapsed(&start), true, &parsed, source);
                 }
             },
             None => {
@@ -170,18 +149,22 @@ pub fn evaluate_with_owner_messages(
                     eval.reason,
                     policy.default_decision().label_zh()
                 );
-                return default_verdict(&eval, policy, reason, elapsed(&start), false, &parsed);
+                let source = if eval.parse_failed { Source::Failsafe } else { Source::Default };
+                return default_verdict(&eval, policy, reason, elapsed(&start), false, &parsed, source);
             }
         }
     }
 
-    let suffix = if policy.defaults.llm_review && policy.llm.base_url.trim().is_empty() {
+    let suffix = if eval.parse_failed {
+        "；解析失败，走默认策略"
+    } else if policy.defaults.llm_review && policy.llm.base_url.trim().is_empty() {
         "；未配置 [llm].base_url，走默认策略"
     } else {
         "；走默认策略"
     };
     let reason = format!("{}{}（{}）", eval.reason, suffix, policy.default_decision().label_zh());
-    default_verdict(&eval, policy, reason, elapsed(&start), false, &parsed)
+    let source = if eval.parse_failed { Source::Failsafe } else { Source::Default };
+    default_verdict(&eval, policy, reason, elapsed(&start), false, &parsed, source)
 }
 
 fn default_verdict(
@@ -191,10 +174,11 @@ fn default_verdict(
     elapsed_ms: u64,
     llm_used: bool,
     parsed: &lexer::ParsedCommand,
+    source: Source,
 ) -> Verdict {
     Verdict {
         decision: policy.default_decision(),
-        source: Source::Default,
+        source,
         rule: None,
         reason,
         elapsed_ms,

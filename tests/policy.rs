@@ -78,16 +78,15 @@ fn invalid_toml_and_invalid_decision_are_errors() {
 }
 
 #[test]
-fn default_decision_never_allow() {
-    let p = Policy::from_toml_str("[defaults]\ndecision = \"allow\"\n").unwrap();
+fn default_decision_allow_is_valid() {
+    let p = Policy::from_toml_str("[defaults]\ndecision = \"allow\"\nllm_review = false\n").unwrap();
     assert_eq!(p.defaults.decision, Decision::Allow);
-    // 运行期强制 fail-safe 为 ask
-    assert_eq!(p.default_decision(), Decision::Ask);
+    assert_eq!(p.default_decision(), Decision::Allow);
     let v = eval_with("mystery-bin --flag", &p);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.source, Source::Default);
     let report = lint_policy(&p, None);
-    assert!(!report.ok(), "lint should reject defaults.decision = allow");
+    assert!(report.errors.is_empty(), "lint should accept defaults.decision = allow: {:?}", report.errors);
 }
 
 #[test]
@@ -110,10 +109,10 @@ fn default_decision_deny_applies_when_undecided_and_on_parse_error() {
 #[test]
 fn missing_sections_use_defaults() {
     let p = Policy::from_toml_str("").unwrap();
-    assert_eq!(p.defaults.decision, Decision::Ask);
+    assert_eq!(p.defaults.decision, Decision::Allow);
     assert!(p.defaults.llm_review);
     assert!(p.defaults.bash_only);
-    assert_eq!(p.default_decision(), Decision::Ask);
+    assert_eq!(p.default_decision(), Decision::Allow);
 }
 
 #[test]
@@ -169,10 +168,9 @@ fn disabled_builtin_rule() {
     )
     .unwrap();
     let v = eval_with("rm -rf /", &p);
-    // 禁用 deny 规则后不能 deny，但绝不能 allow
+    // 禁用 deny 规则后不再 deny，走默认策略 allow
     assert_ne!(v.decision, Decision::Deny, "{:?}", v);
-    assert_ne!(v.decision, Decision::Allow, "{:?}", v);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.source, Source::Default);
 
     let p2 = Policy::from_toml_str(
@@ -180,7 +178,8 @@ fn disabled_builtin_rule() {
     )
     .unwrap();
     let v = eval_with("ls", &p2);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.source, Source::Default);
 }
 
 #[test]
@@ -317,7 +316,7 @@ fn load_policy_explicit_path_and_missing() {
     let path = dir.join("custom.toml");
     write_file(&path, OFFLINE_POLICY);
     let (p, used) = load_policy(Some(&path)).expect("load explicit");
-    assert_eq!(p.default_decision(), Decision::Ask);
+    assert_eq!(p.default_decision(), Decision::Allow);
     assert_eq!(used.as_deref(), Some(path.as_path()));
 
     let missing = dir.join("nope.toml");
@@ -388,7 +387,8 @@ fn defaults_allow_in_git_project_parsing_and_toggle() {
     )
     .unwrap();
     let v = evaluate("mystery-bin --flag", &dir, &off, None, false);
-    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.source, Source::Default);
 
     let r = lint_policy(&on, None);
     assert!(r.errors.is_empty(), "{:?}", r.errors);

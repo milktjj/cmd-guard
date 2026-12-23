@@ -79,6 +79,14 @@ pub struct ParsedCommand {
     pub raw: String,
     pub segments: Vec<Segment>,
     pub errors: Vec<String>,
+    /// 去掉 heredoc 正文（数据正文与 shell heredoc 正文）后的顶层 shell 文本，
+    /// 用于全局原始正则/token 扫描，避免把脚本/数据内容当成 shell 命令。
+    #[serde(default)]
+    pub shell_raw: String,
+    /// shell_raw 加上所有嵌套脚本（`$(...)`、`sh -c`、shell heredoc 正文等）的 shell_raw，
+    /// 全局正则扫描使用该文本。
+    #[serde(default)]
+    pub scan_raw: String,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +126,7 @@ fn parse_inner(input: &str, depth: usize) -> ParsedCommand {
     let mut scanner = Scanner::new(input);
     let (toks, nested_scripts, heredocs) = scanner.run();
     parsed.errors.extend(scanner.errors);
+    let shell_raw = exclude_char_ranges(input, &scanner.excluded_ranges);
 
     let (raw_segments, split_errors) = split_tokens(toks);
     parsed.errors.extend(split_errors);
@@ -174,9 +183,11 @@ fn parse_inner(input: &str, depth: usize) -> ParsedCommand {
     }
 
     // 递归解析所有嵌套脚本/子命令；嵌套段追加在同一列表并标记 nested。
+    let mut scan_parts: Vec<String> = vec![shell_raw.clone()];
     for script in extra_nested {
         let sub = parse_inner(&script, depth + 1);
         parsed.errors.extend(sub.errors);
+        scan_parts.push(sub.scan_raw);
         for mut seg in sub.segments {
             seg.nested = true;
             segments.push(seg);
@@ -184,26 +195,49 @@ fn parse_inner(input: &str, depth: usize) -> ParsedCommand {
     }
 
     parsed.segments = segments;
+    parsed.shell_raw = shell_raw;
+    parsed.scan_raw = scan_parts.join("\n");
     parsed
 }
 
-const HEREDOC_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"];
-const HEREDOC_SCRIPT_LANGS: &[&str] = &[
-    "python", "python3", "perl", "ruby", "node", "php", "lua",
-];
+/// 按字符区间剔除 heredoc 正文，构造用于全局正则扫描的 shell 文本。
+fn exclude_char_ranges(input: &str, ranges: &[(usize, usize)]) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    if ranges.is_empty() {
+        return input.to_string();
+    }
+    let mut sorted: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|&(s, e)| (s.min(chars.len()), e.min(chars.len())))
+        .filter(|(s, e)| s < e)
+        .collect();
+    sorted.sort_unstable();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    for (s, e) in sorted {
+        if s > pos {
+            out.extend(chars[pos..s].iter());
+        }
+        if e > pos {
+            pos = e;
+        }
+    }
+    if pos < chars.len() {
+        out.extend(chars[pos..].iter());
+    }
+    out
+}
 
-/// 判断某段是否属于「heredoc 正文会被当作代码执行」的解释器段。
-/// shell 解释器始终递归解析；python 等脚本语言仅在无参数（直接读 stdin 脚本）时递归，
-/// `python3 - <<'EOF'` 这类带 `-` / 脚本参数的 heredoc 仍按数据、不拆段。
+const HEREDOC_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"];
+
+/// 判断某段是否属于「heredoc 正文会被当作 shell 代码执行」的解释器段。
+/// 只有 shell 解释器的 heredoc 正文会递归拆成嵌套段；python/perl/ruby/node/php/lua
+/// 等脚本语言的 heredoc 正文按数据保存，由 allow.script_exec 的高置信度静态检查处理。
 fn is_heredoc_interpreter(seg: &Segment) -> bool {
     let Some(cmd) = seg.argv.first() else {
         return false;
     };
-    let base = command_basename(cmd);
-    if HEREDOC_SHELLS.contains(&base) {
-        return true;
-    }
-    HEREDOC_SCRIPT_LANGS.contains(&base) && seg.argv.len() == 1
+    HEREDOC_SHELLS.contains(&command_basename(cmd))
 }
 
 const CONTROL_STRIP_KEYWORDS: &[&str] = &[
@@ -253,6 +287,8 @@ struct Scanner {
     nested: Vec<String>,
     heredocs: Vec<String>,
     pending_heredocs: Vec<PendingHeredoc>,
+    /// heredoc 正文（以及结束标记行）在原输入中的字符区间，用于从全局扫描文本中剔除。
+    excluded_ranges: Vec<(usize, usize)>,
 }
 
 impl Scanner {
@@ -264,6 +300,7 @@ impl Scanner {
             nested: Vec::new(),
             heredocs: Vec::new(),
             pending_heredocs: Vec::new(),
+            excluded_ranges: Vec::new(),
         }
     }
 
@@ -505,6 +542,7 @@ impl Scanner {
     }
 
     fn read_heredoc_body(&mut self, spec: &PendingHeredoc) -> String {
+        let range_start = self.i;
         let mut body = String::new();
         loop {
             if self.i >= self.chars.len() {
@@ -512,6 +550,7 @@ impl Scanner {
                     "未闭合的 heredoc（缺少结束标记 {}）",
                     spec.delim
                 ));
+                self.excluded_ranges.push((range_start, self.i));
                 return body;
             }
             let line_start = self.i;
@@ -528,6 +567,7 @@ impl Scanner {
             };
             if cmp_line == spec.delim {
                 self.i = if j < self.chars.len() { j + 1 } else { j };
+                self.excluded_ranges.push((range_start, self.i));
                 return body;
             }
             if spec.strip_tabs {
@@ -544,6 +584,7 @@ impl Scanner {
                     "未闭合的 heredoc（缺少结束标记 {}）",
                     spec.delim
                 ));
+                self.excluded_ranges.push((range_start, self.i));
                 return body;
             }
         }
@@ -860,6 +901,7 @@ impl Scanner {
                 '\n' => {
                     j += 1;
                     if !pending.is_empty() {
+                        let range_start = j;
                         let specs = std::mem::take(&mut pending);
                         for (delim, strip_tabs) in specs {
                             loop {
@@ -885,6 +927,7 @@ impl Scanner {
                                 }
                             }
                         }
+                        self.excluded_ranges.push((range_start, j));
                     }
                     continue;
                 }
