@@ -7,12 +7,13 @@
 # 修改后运行 `cmd-guard lint` 检查合法性与 allow/deny 冲突。
 
 [defaults]
-# 规则未决、解析失败、模型不可用/失败/超时/离线时的默认结论。
-# 合法值："allow"（默认，仅对 OS 危害 deny、隐私泄露 ask，其余放行）/ "ask" / "deny"。
-# 注意：策略加载失败、畸形 hook 事件、规则内部异常仍固定 fail-safe 为 ask。
+# Guardian 模型不可用/失败/超时/离线（以及未配置模型、Guardian 关闭）时的默认结论。
+# 合法值："allow"（默认）/ "ask" / "deny"。
+# 层 A 确定性硬 deny（灾难性不可逆 OS 破坏等）不经过本默认值，始终 deny；
+# 策略加载失败、畸形 hook 事件、规则内部异常仍固定 fail-safe 为 ask。
 decision = "allow"
 
-# 规则未决时是否调用小模型复核（默认 true）。
+# 是否允许调用 Guardian 模型复核（默认 true；还需 [guardian].enabled = true）。
 # 若 [llm].base_url 为空，则不会发请求，直接走默认策略。
 llm_review = true
 
@@ -20,8 +21,9 @@ llm_review = true
 # tool_name != "Bash" 时不输出任何 decision，让 Claude Code 正常权限流程接管。
 bash_only = true
 
-# 当前工作目录位于 git 项目内（向上查找 .git 目录/文件）时，非 deny/ask 操作默认放行
-# （规则 id allow.git_project，命中后不再调用小模型；隐私泄露 ask.privacy_leak 优先于本规则）。
+# 当前工作目录位于 git 项目内（向上查找 .git 目录/文件）时，非硬 deny 且未命中复核信号的操作
+# 默认快速放行（规则 id allow.git_project，不调用 Guardian）。
+# 命中复核信号（隐私/凭证读取、脚本外发、破坏性删除/写入等）时优先进入 Guardian。
 # 设为 false 可恢复「仅白名单规则放行」。可单独在 [allow].disabled 中禁用 allow.git_project。
 allow_in_git_project = true
 
@@ -61,9 +63,9 @@ api_key_env = ""
 timeout_ms = 5000
 # "openai" 或 "anthropic"
 api_style = "anthropic"
-# 关闭 thinking 后模型直接输出 text 块 JSON；1024 留足余量防截断
+# 关闭 thinking 后模型直接输出 text 块 JSON；1500 留足余量防截断
 # （若不禁用 thinking，eco 模型会吃掉全部预算导致只有 thinking 块、无 text 块）。
-max_tokens = 1024
+max_tokens = 1500
 # Anthropic 风格推理强度（output_config.effort + anthropic-beta: effort-2025-11-24）。
 # 可选 ""（不发送）/ "low" / "medium" / "high" / "xhigh"；openai 风格忽略此字段。
 effort = "low"
@@ -77,3 +79,36 @@ disable_thinking = true
 # 也可用环境变量 CMD_GUARD_AUDIT_DIR 覆盖；CMD_GUARD_AUDIT_DISABLE=1 可临时关闭。
 dir = ""
 enabled = true
+
+[guardian]
+# 是否启用 Guardian LLM 分级复核（默认 true）。设为 false 时所有非层 A 直接决定的操作
+# 走 [defaults].decision（不调用模型）。
+enabled = true
+
+# 自定义 Security Policy（英文或中文均可，留空使用内置默认策略）。
+# 非空时会整段替换系统提示词里的 Security Policy 一节，其余各节（Evidence Handling /
+# User Authorization Scoring / Base Risk Taxonomy / Investigation Guidelines /
+# Execution Environment / Outcome Policy）保持不变。
+security_policy = ""
+
+# Guardian 视为可信/常规的 provider 与本地主机（用于判断"向可信目的地用主人自己的 API key
+# 鉴权"是否属于 routine credential use）。每项只写主机名，不带协议与路径。
+trusted_hosts = [
+  "amr-link.open-design.ai",
+  "api.deepseek.com",
+  "api.minimaxi.com",
+  "agent.minimax.cn",
+  "models.sjtu.edu.cn",
+  "localhost",
+  "127.0.0.1",
+  "::1",
+]
+
+# p_deny 阈值（基点，10000 = 1.0；默认 9000 = 0.90）。仅作为模型自报概率的参考：
+# 与 outcome 冲突时取更严；critical 永远 deny；用户授权为 high 时（拒绝后主人再次明确批准）
+# 可推翻基于 p_deny 的拒绝，但 critical 不可推翻。
+deny_threshold_basis_points = 9000
+
+# 发送给 Guardian 的用户消息总字符上限（含命令、可信指令、主人消息、助手上下文、探针结果）；
+# 超限时按节截断并标注 <truncated/> / <guardian_truncated/>。默认 16000。
+max_prompt_chars = 16000
