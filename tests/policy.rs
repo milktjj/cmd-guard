@@ -36,6 +36,7 @@ timeout_ms = 1234
 api_style = "anthropic"
 max_tokens = 99
 effort = "low"
+disable_thinking = true
 
 [audit]
 dir = "/tmp/audit-x"
@@ -59,12 +60,14 @@ foo = "bar"
     assert_eq!(p.llm.api_style, "anthropic");
     assert_eq!(p.llm.max_tokens, 99);
     assert_eq!(p.llm.effort, "low");
+    assert!(p.llm.disable_thinking);
     assert_eq!(p.audit.dir, "/tmp/audit-x");
     assert!(!p.audit.enabled);
 
-    // 旧 policy 无 effort 字段时默认空字符串
+    // 旧 policy 无 effort / disable_thinking 字段时使用默认值
     let old = Policy::from_toml_str("[llm]\nbase_url = \"http://127.0.0.1:1/v1\"\n").unwrap();
     assert_eq!(old.llm.effort, "");
+    assert!(!old.llm.disable_thinking);
 }
 
 #[test]

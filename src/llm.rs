@@ -111,6 +111,11 @@ Respond with ONLY a JSON object, no markdown: {\"decision\":\"allow|ask|deny\",\
                     obj.insert("output_config".to_string(), json!({"effort": effort}));
                 }
             }
+            if self.cfg.disable_thinking {
+                if let Some(obj) = b.as_object_mut() {
+                    obj.insert("thinking".to_string(), json!({"type": "disabled"}));
+                }
+            }
             b
         } else {
             json!({

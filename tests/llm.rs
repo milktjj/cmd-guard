@@ -294,6 +294,7 @@ fn http_reviewer_openai_style() {
         api_style: "openai".to_string(),
         max_tokens: 50,
         effort: String::new(),
+        disable_thinking: false,
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let out = reviewer
@@ -328,6 +329,7 @@ fn http_reviewer_anthropic_style() {
         api_style: "anthropic".to_string(),
         max_tokens: 50,
         effort: String::new(),
+        disable_thinking: false,
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let out = reviewer
@@ -354,6 +356,7 @@ fn http_reviewer_errors_on_bad_status_and_invalid_body() {
         api_style: "openai".to_string(),
         max_tokens: 20,
         effort: String::new(),
+        disable_thinking: false,
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let err = reviewer
@@ -397,6 +400,7 @@ fn http_reviewer_timeout_and_connection_refused() {
         api_style: "openai".to_string(),
         max_tokens: 20,
         effort: String::new(),
+        disable_thinking: false,
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let start = std::time::Instant::now();
@@ -452,6 +456,7 @@ fn http_reviewer_anthropic_effort_low_sets_output_config_and_beta_header() {
         api_style: "anthropic".to_string(),
         max_tokens: 300,
         effort: "low".to_string(),
+        disable_thinking: false,
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let out = reviewer
@@ -472,7 +477,44 @@ fn http_reviewer_anthropic_effort_low_sets_output_config_and_beta_header() {
     assert_eq!(json["model"], "deepseek-v4.1-flash-eco-1214");
     assert_eq!(json["max_tokens"], 300);
     assert_eq!(json["output_config"]["effort"], "low");
+    assert!(json.get("thinking").is_none(), "{}", json);
     assert!(json.get("temperature").is_none());
+}
+
+#[test]
+fn http_reviewer_anthropic_disable_thinking_sets_thinking_disabled_with_effort() {
+    let body = serde_json::json!({
+        "stop_reason": "end_turn",
+        "content": [{"type": "text", "text": "{\"decision\":\"allow\",\"reason\":\"safe mirror\"}"}]
+    })
+    .to_string();
+    let server = MockServer::start(200, body, 0);
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "deepseek-v4.1-flash-eco-1214".to_string(),
+        api_key_env: String::new(),
+        timeout_ms: 2000,
+        api_style: "anthropic".to_string(),
+        max_tokens: 1024,
+        effort: "low".to_string(),
+        disable_thinking: true,
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let out = reviewer
+        .review(&ReviewRequest {
+            command: "rsync -av --delete ./ /tmp/cg-e2e/mirror/".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .expect("review ok");
+    assert_eq!(out.decision, Decision::Allow);
+    assert_eq!(out.reason, "safe mirror");
+    let req = server.join();
+    let (head, json) = split_http_request(&req);
+    assert!(req.starts_with("POST /v1/messages "), "{}", req);
+    assert!(head.contains("anthropic-beta: effort-2025-11-24"), "{}", head);
+    assert_eq!(json["thinking"]["type"], "disabled");
+    assert_eq!(json["output_config"]["effort"], "low");
+    assert_eq!(json["max_tokens"], 1024);
 }
 
 #[test]
@@ -490,6 +532,7 @@ fn http_reviewer_anthropic_without_effort_omits_output_config_and_beta() {
         api_style: "anthropic".to_string(),
         max_tokens: 100,
         effort: String::new(),
+        disable_thinking: false,
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let out = reviewer
@@ -504,6 +547,7 @@ fn http_reviewer_anthropic_without_effort_omits_output_config_and_beta() {
     assert!(head.contains("anthropic-version: 2023-06-01"), "{}", head);
     assert!(!head.contains("anthropic-beta"), "{}", head);
     assert!(json.get("output_config").is_none(), "{}", json);
+    assert!(json.get("thinking").is_none(), "{}", json);
 }
 
 #[test]
@@ -517,6 +561,7 @@ fn http_reviewer_openai_ignores_effort() {
         api_style: "openai".to_string(),
         max_tokens: 64,
         effort: "low".to_string(),
+        disable_thinking: true,
     };
     let reviewer = HttpReviewer::from_config(&cfg);
     let out = reviewer
@@ -531,5 +576,6 @@ fn http_reviewer_openai_ignores_effort() {
     assert!(req.starts_with("POST /v1/chat/completions "), "{}", req);
     assert!(!head.contains("anthropic-beta"), "{}", head);
     assert!(json.get("output_config").is_none(), "{}", json);
+    assert!(json.get("thinking").is_none(), "{}", json);
     assert_eq!(json["temperature"], 0);
 }

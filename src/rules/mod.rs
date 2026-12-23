@@ -61,6 +61,10 @@ pub struct LlmConfig {
     /// Anthropic 风格推理强度（`output_config.effort`）：空字符串表示不发送，
     /// 可选 `low` / `medium` / `high` / `xhigh`。
     pub effort: String,
+    /// Anthropic 风格是否在请求体发送 `"thinking": {"type": "disabled"}`。
+    /// eco 模型开启 thinking 时会耗尽 `max_tokens` 导致只有 thinking 块没有 text 块，
+    /// 关闭后直接输出文本 JSON（默认 false 兼容旧 policy）。
+    pub disable_thinking: bool,
 }
 
 impl Default for LlmConfig {
@@ -73,6 +77,7 @@ impl Default for LlmConfig {
             api_style: "openai".to_string(),
             max_tokens: 200,
             effort: String::new(),
+            disable_thinking: false,
         }
     }
 }

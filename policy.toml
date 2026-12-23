@@ -50,16 +50,21 @@ model = "deepseek-v4.1-flash-eco-1214"
 # 本机 15721 网关无需鉴权，所以留空（不发送任何鉴权头）；
 # 如网关需要鉴权，改成环境变量名（例如 "CMD_GUARD_LLM_API_KEY"）并在环境里设置。
 api_key_env = ""
-# 超时（毫秒）；模型实测 0.4–0.8s（含 thinking 块），5000ms 留足余量。
+# 超时（毫秒）；关闭 thinking 后模型实测 0.6–0.8s，5000ms 留足余量。
 # 超时/异常/非法输出一律走 defaults.decision，绝不放行。
 timeout_ms = 5000
 # "openai" 或 "anthropic"
 api_style = "anthropic"
-# 模型有 thinking 块（约 30–100 tokens），300 足够容纳 thinking + 文本 JSON。
-max_tokens = 300
+# 关闭 thinking 后模型直接输出 text 块 JSON；1024 留足余量防截断
+# （若不禁用 thinking，eco 模型会吃掉全部预算导致只有 thinking 块、无 text 块）。
+max_tokens = 1024
 # Anthropic 风格推理强度（output_config.effort + anthropic-beta: effort-2025-11-24）。
 # 可选 ""（不发送）/ "low" / "medium" / "high" / "xhigh"；openai 风格忽略此字段。
 effort = "low"
+# Anthropic 风格是否发送 "thinking": {"type": "disabled"}（默认 false）。
+# eco 模型开启 thinking 时会耗尽 max_tokens、只返回 thinking 块没有 text 块；
+# 设为 true 后实测 3/3 直接返回文本 JSON（可与 effort 并存）。
+disable_thinking = true
 
 [audit]
 # 审计日志目录；留空使用 ~/.orca/cmd-guard。
