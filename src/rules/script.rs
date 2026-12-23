@@ -6,9 +6,9 @@
 //! （`open('~/.ssh/id_rsa')`、`Path(...).read_text()`、`fs.readFileSync(...)` 等）才报风险。
 
 use super::bash::{
-    dd_dangerous, is_block_device_write, is_fork_bomb, is_secret_path, mkfs_dangerous,
-    recursive_chmod_chown, rm_dangerous, script_dangerous_path, secret_env_var_re,
-    shutdown_dangerous, token_literal_re,
+    dd_dangerous, is_block_device_write, is_fork_bomb, is_privacy_dir_path, is_secret_path,
+    mkfs_dangerous, recursive_chmod_chown, rm_dangerous, script_dangerous_path, secret_env_name_re,
+    secret_env_var_re, shutdown_dangerous, token_literal_re,
 };
 use crate::lexer::{command_basename, parse, Segment};
 use std::path::{Path, PathBuf};
@@ -637,11 +637,415 @@ fn find_matching_tok_slice(toks: &[&Tok], open_idx: usize) -> Option<usize> {
     None
 }
 
+fn env_key_from_tokens(toks: &[&Tok]) -> Option<String> {
+    let mut out = String::new();
+    for t in toks {
+        match &t.kind {
+            Kind::Str(s) | Kind::Ident(s) => out.push_str(s),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn secret_env_reason(key: &str, ctx: &str) -> Option<String> {
+    if secret_env_name_re().is_match(key) {
+        Some(format!("脚本读取环境变量 token/凭据: {}（{}）", key, ctx))
+    } else {
+        None
+    }
+}
+
+fn whole_env_reason(ctx: &str) -> String {
+    format!("脚本读取环境变量 token/凭据（整包环境: {}）", ctx)
+}
+
+fn bracket_key(toks: &[Tok], open_idx: usize) -> Option<String> {
+    let close = find_matching(toks, open_idx)?;
+    let slice: Vec<&Tok> = toks[open_idx + 1..close].iter().collect();
+    env_key_from_tokens(&slice)
+}
+
+fn keyword_arg_key(toks: &[Tok], open_idx: usize) -> (bool, Option<String>) {
+    let Some(close) = find_matching(toks, open_idx) else {
+        return (false, None);
+    };
+    let args = split_call_args(toks, open_idx, close);
+    if args.is_empty() {
+        return (true, None);
+    }
+    (true, env_key_from_tokens(args[0].as_slice()))
+}
+
+/// 检测脚本读取敏感环境变量或整包导出环境（python/node/perl/ruby/php/lua）。
+fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
+    let n = toks.len();
+    for i in 0..n {
+        let Kind::Ident(id) = &toks[i].kind else {
+            continue;
+        };
+        match lang {
+            ScriptLang::Python => {
+                if id == "environ"
+                    && i >= 2
+                    && toks[i - 1].kind == Kind::Punct('.')
+                    && matches!(&toks[i - 2].kind, Kind::Ident(p) if p == "os")
+                {
+                    let j = i + 1;
+                    if j >= n {
+                        return Some(whole_env_reason("os.environ"));
+                    }
+                    match &toks[j].kind {
+                        Kind::Punct('[') => {
+                            if let Some(key) = bracket_key(toks, j) {
+                                if let Some(r) = secret_env_reason(&key, "os.environ") {
+                                    return Some(r);
+                                }
+                            }
+                            continue;
+                        }
+                        Kind::Punct('.') => {
+                            if let Some(Kind::Ident(m)) = toks.get(j + 1).map(|t| &t.kind) {
+                                if matches!(m.as_str(), "get" | "pop" | "setdefault") {
+                                    if toks
+                                        .get(j + 2)
+                                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                                    {
+                                        let (_, key) = keyword_arg_key(toks, j + 2);
+                                        if let Some(k) = key {
+                                            if let Some(r) = secret_env_reason(
+                                                &k,
+                                                &format!("os.environ.{}", m),
+                                            ) {
+                                                return Some(r);
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if matches!(
+                                    m.as_str(),
+                                    "items" | "keys" | "values" | "copy" | "__iter__"
+                                ) {
+                                    return Some(whole_env_reason("os.environ"));
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {
+                            // `"HOME" in os.environ` 只判断键是否存在，不读值
+                            if i >= 3
+                                && matches!(&toks[i - 3].kind, Kind::Ident(p) if p == "in")
+                            {
+                                continue;
+                            }
+                            return Some(whole_env_reason("os.environ"));
+                        }
+                    }
+                }
+                if id == "getenv"
+                    && i >= 2
+                    && toks[i - 1].kind == Kind::Punct('.')
+                    && matches!(&toks[i - 2].kind, Kind::Ident(p) if p == "os")
+                    && toks
+                        .get(i + 1)
+                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                {
+                    let (_, key) = keyword_arg_key(toks, i + 1);
+                    if let Some(k) = key {
+                        if let Some(r) = secret_env_reason(&k, "os.getenv") {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+            ScriptLang::Node => {
+                if id == "env"
+                    && i >= 2
+                    && toks[i - 1].kind == Kind::Punct('.')
+                    && matches!(&toks[i - 2].kind, Kind::Ident(p) if p == "process")
+                {
+                    let j = i + 1;
+                    if j >= n {
+                        return Some(whole_env_reason("process.env"));
+                    }
+                    match &toks[j].kind {
+                        Kind::Punct('.') => {
+                            if let Some(Kind::Ident(prop)) = toks.get(j + 1).map(|t| &t.kind) {
+                                if let Some(r) = secret_env_reason(prop, "process.env") {
+                                    return Some(r);
+                                }
+                            }
+                            continue;
+                        }
+                        Kind::Punct('[') => {
+                            if let Some(key) = bracket_key(toks, j) {
+                                if let Some(r) = secret_env_reason(&key, "process.env") {
+                                    return Some(r);
+                                }
+                            }
+                            continue;
+                        }
+                        _ => return Some(whole_env_reason("process.env")),
+                    }
+                }
+            }
+            ScriptLang::Perl => {
+                if id == "ENV" {
+                    if i >= 1 && toks[i - 1].kind == Kind::Punct('$') {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|t| t.kind == Kind::Punct('{'))
+                        {
+                            if let Some(close) = find_matching(toks, i + 1) {
+                                let slice: Vec<&Tok> = toks[i + 2..close].iter().collect();
+                                if let Some(key) = env_key_from_tokens(&slice) {
+                                    if let Some(r) = secret_env_reason(&key, "$ENV") {
+                                        return Some(r);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if i >= 1 && toks[i - 1].kind == Kind::Punct('%') {
+                        return Some(whole_env_reason("%ENV"));
+                    }
+                }
+            }
+            ScriptLang::Ruby => {
+                if id == "ENV" {
+                    if i >= 1 && toks[i - 1].kind == Kind::Punct('.') {
+                        continue;
+                    }
+                    let j = i + 1;
+                    if j >= n {
+                        return Some(whole_env_reason("ENV"));
+                    }
+                    match &toks[j].kind {
+                        Kind::Punct('[') => {
+                            if let Some(key) = bracket_key(toks, j) {
+                                if let Some(r) = secret_env_reason(&key, "ENV") {
+                                    return Some(r);
+                                }
+                            }
+                            continue;
+                        }
+                        Kind::Punct('.') => {
+                            if let Some(Kind::Ident(m)) = toks.get(j + 1).map(|t| &t.kind) {
+                                if matches!(m.as_str(), "fetch" | "values_at")
+                                    && toks
+                                        .get(j + 2)
+                                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                                {
+                                    if let Some(close) = find_matching(toks, j + 2) {
+                                        for arg in split_call_args(toks, j + 2, close) {
+                                            if let Some(key) = env_key_from_tokens(arg.as_slice()) {
+                                                if let Some(r) =
+                                                    secret_env_reason(&key, &format!("ENV.{}", m))
+                                                {
+                                                    return Some(r);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if matches!(
+                                    m.as_str(),
+                                    "to_h"
+                                        | "each"
+                                        | "each_pair"
+                                        | "each_key"
+                                        | "each_value"
+                                        | "keys"
+                                        | "values"
+                                        | "map"
+                                        | "collect"
+                                        | "select"
+                                        | "reject"
+                                        | "to_a"
+                                        | "inspect"
+                                        | "to_s"
+                                        | "filter_map"
+                                        | "transform_values"
+                                ) {
+                                    return Some(whole_env_reason("ENV"));
+                                }
+                            }
+                            continue;
+                        }
+                        _ => return Some(whole_env_reason("ENV")),
+                    }
+                }
+            }
+            ScriptLang::Php => {
+                if id == "getenv"
+                    && (i == 0 || toks[i - 1].kind != Kind::Punct('.'))
+                    && toks
+                        .get(i + 1)
+                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                {
+                    let (present, key) = keyword_arg_key(toks, i + 1);
+                    if present && key.is_none() {
+                        return Some(whole_env_reason("getenv()"));
+                    }
+                    if let Some(k) = key {
+                        if let Some(r) = secret_env_reason(&k, "getenv") {
+                            return Some(r);
+                        }
+                    }
+                }
+                if matches!(id.as_str(), "_ENV" | "_SERVER")
+                    && i >= 1
+                    && toks[i - 1].kind == Kind::Punct('$')
+                {
+                    let j = i + 1;
+                    if toks
+                        .get(j)
+                        .is_some_and(|t| t.kind == Kind::Punct('['))
+                    {
+                        if let Some(key) = bracket_key(toks, j) {
+                            if let Some(r) = secret_env_reason(&key, &format!("${}", id)) {
+                                return Some(r);
+                            }
+                        }
+                        continue;
+                    }
+                    return Some(whole_env_reason(&format!("${}", id)));
+                }
+            }
+            ScriptLang::Lua => {
+                if id == "getenv"
+                    && i >= 2
+                    && toks[i - 1].kind == Kind::Punct('.')
+                    && matches!(&toks[i - 2].kind, Kind::Ident(p) if p == "os")
+                    && toks
+                        .get(i + 1)
+                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                {
+                    let (_, key) = keyword_arg_key(toks, i + 1);
+                    if let Some(k) = key {
+                        if let Some(r) = secret_env_reason(&k, "os.getenv") {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn push_home_chain(toks: &[&Tok], out: &mut Vec<String>) {
+    if toks
+        .iter()
+        .any(|t| matches!(&t.kind, Kind::Ident(n) if n == "home"))
+    {
+        let lit: Vec<String> = toks
+            .iter()
+            .filter_map(|t| match &t.kind {
+                Kind::Str(s) if !s.starts_with('~') => Some(s.trim_start_matches('/').to_string()),
+                _ => None,
+            })
+            .collect();
+        let cand = if lit.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", lit.join("/"))
+        };
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+}
+
+fn paths_from_token_slice(toks: &[&Tok], var_paths: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut out = join_string_literals(toks);
+    for t in toks {
+        if let Kind::Ident(v) = &t.kind {
+            if let Some((_, vals)) = var_paths.iter().find(|(n, _)| n == v) {
+                for val in vals {
+                    if !out.contains(val) {
+                        out.push(val.clone());
+                    }
+                }
+            }
+        }
+    }
+    push_home_chain(toks, &mut out);
+    out
+}
+
+fn receiver_before_call(
+    toks: &[Tok],
+    call_idx: usize,
+    var_paths: &[(String, Vec<String>)],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if call_idx >= 2 && toks[call_idx - 1].kind == Kind::Punct('.') {
+        let recv_end = call_idx - 2;
+        match &toks[recv_end].kind {
+            Kind::Ident(name) => {
+                if let Some((_, vals)) = var_paths.iter().find(|(n, _)| n == name) {
+                    for v in vals {
+                        if !out.contains(v) {
+                            out.push(v.clone());
+                        }
+                    }
+                }
+            }
+            Kind::Punct(')') => {
+                let mut depth = 0usize;
+                let mut k = recv_end + 1;
+                while k > 0 {
+                    k -= 1;
+                    match &toks[k].kind {
+                        Kind::Punct(')') => depth += 1,
+                        Kind::Punct('(') => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                let slice: Vec<&Tok> = toks[k + 1..recv_end].iter().collect();
+                                for s in join_string_literals(&slice) {
+                                    if !out.contains(&s) {
+                                        out.push(s);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut start = call_idx;
+        while start > 0
+            && toks[start - 1].kind != Kind::Newline
+            && toks[start - 1].kind != Kind::Punct(';')
+        {
+            start -= 1;
+        }
+        let window: Vec<&Tok> = toks[start..call_idx].iter().collect();
+        push_home_chain(&window, &mut out);
+    }
+    out
+}
+
 fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
     let mut an = Analyzer {
         os_harm: None,
         privacy: None,
     };
+    if let Some(reason) = analyze_env_access(lang, toks) {
+        an.set_privacy(reason);
+    }
     // 剥离注释与字符串后的骨架文本（用于识别真正的代码标识符/结构）。
     let mut skeleton = String::new();
     for t in toks {
@@ -780,13 +1184,42 @@ fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
         };
         let args = split_call_args(toks, idx + 1, close);
 
-        // 1) shutil.rmtree / rmtree
-        if name == "rmtree" {
-            if let Some(first) = args.first() {
-                for s in join_string_literals(first) {
-                    if let Some(kind) = script_dangerous_path(&s) {
+        // 1) 删除类调用：shutil.rmtree / os.remove / os.unlink / Path.unlink / fs.unlinkSync / fs.rmSync 等
+        let is_delete_call = matches!(
+            name,
+            "rmtree"
+                | "remove"
+                | "unlink"
+                | "rmdir"
+                | "delete"
+                | "unlinkSync"
+                | "rmSync"
+                | "rmdirSync"
+                | "rm"
+                | "rm_rf"
+                | "rm_r"
+                | "remove_entry"
+                | "remove_entry_secure"
+        );
+        if is_delete_call {
+            let targets: Vec<String> = if let Some(first) = args.first() {
+                paths_from_token_slice(first, &var_paths)
+            } else {
+                receiver_before_call(toks, idx, &var_paths)
+            };
+            if name == "rmtree" {
+                for s in &targets {
+                    if let Some(kind) = script_dangerous_path(s) {
                         an.set_os(format!("脚本调用 {} 删除{}（{}）", name, kind, s));
                     }
+                }
+            }
+            for s in &targets {
+                if let Some(kind) = is_secret_path(s).or_else(|| is_privacy_dir_path(s)) {
+                    an.set_privacy(format!(
+                        "脚本调用 {} 删除敏感/隐私路径 {:?}（{}）",
+                        name, s, kind
+                    ));
                 }
             }
         }

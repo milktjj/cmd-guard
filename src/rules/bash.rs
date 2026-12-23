@@ -128,12 +128,11 @@ pub(crate) fn is_sensitive_path(arg: &str) -> Option<&'static str> {
     None
 }
 
-/// 新增的隐私路径（读取类判断专用；不并入 `is_sensitive_path`，避免写 settings 被当作 deny.sensitive_write）。
-pub(crate) fn is_privacy_path(arg: &str) -> Option<&'static str> {
-    if arg.is_empty() {
+fn home_relative_path(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let trimmed = arg.trim();
     let mut norm = normalize_home(trimmed);
     // 绝对路径（本机 HOME 下）也归一化为 `~/...`
     if let Ok(home) = std::env::var("HOME") {
@@ -146,30 +145,113 @@ pub(crate) fn is_privacy_path(arg: &str) -> Option<&'static str> {
             }
         }
     }
-    let rest = match norm.strip_prefix("~/") {
-        Some(r) => r.trim_end_matches('/'),
-        None => return None,
-    };
-    match rest {
-        ".claude/settings.json" => return Some("Claude 设置文件 ~/.claude/settings.json"),
-        ".claude.json" => return Some("Claude 配置 ~/.claude.json"),
-        ".dsh/.credentials.yaml" => return Some("DSH 凭据 ~/.dsh/.credentials.yaml"),
-        ".config/gh/hosts.yml" => return Some("GitHub CLI 凭据 ~/.config/gh/hosts.yml"),
-        ".cc-switch/cc-switch.db" => return Some("CC-Switch 数据库 ~/.cc-switch/cc-switch.db"),
-        ".orca/zimbra_cred.txt" => return Some("Orca 凭据 ~/.orca/zimbra_cred.txt"),
-        ".docker/config.json" => return Some("Docker 凭据 ~/.docker/config.json"),
-        ".codex/config.toml" => return Some("Codex 配置 ~/.codex/config.toml"),
-        _ => {}
+    norm.strip_prefix("~/")
+        .map(|r| r.trim_end_matches('/').to_string())
+}
+
+fn is_backup_tail(s: &str) -> bool {
+    s.starts_with("bak") || s.starts_with("backup")
+}
+
+/// `base` 本身，或 `base.bak*` / `base.backup*` 备份文件。
+fn privacy_file_matches(rest: &str, base: &str) -> bool {
+    if rest == base {
+        return true;
     }
-    if rest.starts_with(".minimax/auth/")
-        && (rest.ends_with("/auth.json") || rest == ".minimax/auth/auth.json")
+    rest.strip_prefix(base)
+        .and_then(|s| s.strip_prefix('.'))
+        .is_some_and(is_backup_tail)
+}
+
+/// 新增的隐私路径（读取类判断专用；不并入 `is_sensitive_path`，避免写 settings 被当作 deny.sensitive_write）。
+pub(crate) fn is_privacy_path(arg: &str) -> Option<&'static str> {
+    let rest = home_relative_path(arg)?;
+    if privacy_file_matches(&rest, ".claude/settings.json")
+        || privacy_file_matches(&rest, ".claude/settings.local.json")
     {
-        return Some("MiniMax 凭据 ~/.minimax/auth/**/auth.json");
+        return Some("Claude 设置文件 ~/.claude/settings.json");
+    }
+    if privacy_file_matches(&rest, ".claude.json") {
+        return Some("Claude 配置 ~/.claude.json");
+    }
+    if privacy_file_matches(&rest, ".dsh/.credentials.yaml") {
+        return Some("DSH 凭据 ~/.dsh/.credentials.yaml");
+    }
+    if privacy_file_matches(&rest, ".config/gh/hosts.yml") {
+        return Some("GitHub CLI 凭据 ~/.config/gh/hosts.yml");
+    }
+    if privacy_file_matches(&rest, ".cc-switch/cc-switch.db") {
+        return Some("CC-Switch 数据库 ~/.cc-switch/cc-switch.db");
+    }
+    if privacy_file_matches(&rest, ".orca/zimbra_cred.txt") {
+        return Some("Orca 凭据 ~/.orca/zimbra_cred.txt");
+    }
+    if privacy_file_matches(&rest, ".docker/config.json") {
+        return Some("Docker 凭据 ~/.docker/config.json");
+    }
+    if privacy_file_matches(&rest, ".codex/config.toml") {
+        return Some("Codex 配置 ~/.codex/config.toml");
+    }
+    if let Some(tail) = rest.strip_prefix(".minimax/auth/") {
+        let last = tail.rsplit('/').next().unwrap_or(tail);
+        if privacy_file_matches(last, "auth.json") {
+            return Some("MiniMax 凭据 ~/.minimax/auth/**/auth.json");
+        }
     }
     if let Some(name) = rest.strip_prefix(".orca/") {
-        if !name.contains('/') && name.ends_with("-api-key.enc") {
-            return Some("Orca API key 密文 ~/.orca/*-api-key.enc");
+        if !name.contains('/') {
+            if let Some(pos) = name.find("-api-key.enc") {
+                if pos > 0 {
+                    let tail = &name[pos + "-api-key.enc".len()..];
+                    if tail.is_empty()
+                        || tail
+                            .strip_prefix('.')
+                            .is_some_and(is_backup_tail)
+                    {
+                        return Some("Orca API key 密文 ~/.orca/*-api-key.enc");
+                    }
+                }
+            }
         }
+    }
+    None
+}
+
+/// 直接包含隐私文件的目录路径（只用于内容读取/复制/打包，ls/stat/du 元数据查询不触发）。
+pub(crate) fn is_privacy_dir_path(arg: &str) -> Option<&'static str> {
+    let rest = home_relative_path(arg)?;
+    if rest == ".config/gh" || rest.starts_with(".config/gh/") {
+        return Some("GitHub CLI 配置目录 ~/.config/gh");
+    }
+    if rest == ".minimax/auth" || rest.starts_with(".minimax/auth/") {
+        return Some("MiniMax 凭据目录 ~/.minimax/auth");
+    }
+    if rest == ".dsh" || rest.starts_with(".dsh/") {
+        return Some("DSH 配置目录 ~/.dsh");
+    }
+    if rest == ".cc-switch" || rest.starts_with(".cc-switch/") {
+        return Some("CC-Switch 配置目录 ~/.cc-switch");
+    }
+    if rest == ".claude"
+        || rest == ".claude/backups"
+        || rest.starts_with(".claude/backups/")
+        || rest == ".claude/backup"
+        || rest.starts_with(".claude/backup/")
+    {
+        return Some("Claude 配置目录 ~/.claude");
+    }
+    if rest == ".codex"
+        || rest == ".codex/backups"
+        || rest.starts_with(".codex/backups/")
+        || rest == ".codex/backup"
+        || rest.starts_with(".codex/backup/")
+    {
+        return Some("Codex 配置目录 ~/.codex");
+    }
+    // ~/.orca 下还有 bots/worktree 等普通目录，仅整个 ~/.orca 目录本身按隐私目录处理；
+    // 具体隐私文件由 is_privacy_path 精确匹配。
+    if rest == ".orca" {
+        return Some("Orca 凭据目录 ~/.orca");
     }
     None
 }
@@ -273,7 +355,18 @@ pub(crate) fn secret_env_var_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\$\{?[A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIALS?)[A-Z0-9_]*\}?",
+            r"(?i)\$\{?[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIALS?)[A-Za-z0-9_]*\}?",
+        )
+        .unwrap()
+    })
+}
+
+/// 脚本中裸环境变量名（如 `GITHUB_TOKEN`、`ANTHROPIC_API_KEY`）是否属于凭据/令牌。
+pub(crate) fn secret_env_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIALS?)[A-Za-z0-9_]*$",
         )
         .unwrap()
     })
@@ -4523,7 +4616,7 @@ fn first_secret_arg<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(Stri
         if a.is_empty() || a.starts_with('-') {
             continue;
         }
-        if let Some(kind) = is_secret_path(a) {
+        if let Some(kind) = is_secret_path(a).or_else(|| is_privacy_dir_path(a)) {
             return Some((a.to_string(), kind));
         }
     }
@@ -4680,10 +4773,77 @@ fn content_reader_privacy(seg: &Segment) -> Option<String> {
         for script in scripts {
             for cap in sed_read_cmd_re().captures_iter(&script) {
                 let p = &cap[1];
-                if let Some(kind) = is_secret_path(p) {
+                if let Some(kind) = is_secret_path(p).or_else(|| is_privacy_dir_path(p)) {
                     return Some(format!("sed r 命令读取隐私或敏感文件 {}（{}）", p, kind));
                 }
             }
+        }
+        return None;
+    }
+    if base == "bat" {
+        let pos = positionals_of(
+            argv,
+            &[
+                "-l", "--language", "-r", "--range", "--line-range", "--theme", "--style",
+                "--paging", "--color", "--decorations", "--tabs", "--terminal-width",
+                "--highlight-line", "--file-name", "--diff-context",
+            ],
+        );
+        if let Some((path, kind)) = first_secret_arg(pos.iter().copied()) {
+            return Some(format!("bat 读取/打印隐私或敏感文件 {}（{}）", path, kind));
+        }
+        return None;
+    }
+    if matches!(base, "jq" | "yq") {
+        let value_flags: &[&str] = &[
+            "-f", "--from-file", "--arg", "--argjson", "--slurpfile", "--rawfile", "-L",
+            "--indent", "--output-format", "-o", "--input-format", "-p",
+        ];
+        let pos = positionals_of(argv, value_flags);
+        let has_from_file = argv[1..].iter().any(|a| {
+            a == "-f"
+                || a == "--from-file"
+                || a.starts_with("--from-file=")
+                || (a.starts_with("-f") && a.len() > 2)
+        });
+        let files: Vec<&str> = if base == "yq"
+            && matches!(pos.first().copied(), Some("eval" | "e" | "read"))
+        {
+            if pos.len() > 2 {
+                pos[2..].to_vec()
+            } else {
+                Vec::new()
+            }
+        } else if has_from_file {
+            pos
+        } else if pos.len() > 1 {
+            pos[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if let Some((path, kind)) = first_secret_arg(files.into_iter()) {
+            return Some(format!("{} 读取隐私或敏感文件 {}（{}）", base, path, kind));
+        }
+        return None;
+    }
+    if base == "plutil" {
+        let is_write = argv[1..].iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-replace" | "-remove" | "-insert" | "-append" | "-create"
+            )
+        });
+        if is_write {
+            return None;
+        }
+        let pos = positionals_of(
+            argv,
+            &[
+                "-o", "--output", "-convert", "-ext", "-extract", "-type", "-offset",
+            ],
+        );
+        if let Some((path, kind)) = first_secret_arg(pos.iter().copied()) {
+            return Some(format!("plutil 读取/打印隐私或敏感文件 {}（{}）", path, kind));
         }
         return None;
     }

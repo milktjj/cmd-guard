@@ -292,7 +292,7 @@ cmd-guard lint --json
 
 | 规则 id | 覆盖内容 |
 | --- | --- |
-| `ask.privacy_leak` | 读取/打印/复制/导出本地凭据或环境 token：① 既有敏感路径（`~/.ssh`、`~/.aws`、`~/.gnupg`、`id_rsa/id_ed25519/id_ecdsa/id_dsa`、非示例 `.env`、`.netrc`、`.git-credentials`、`/etc/passwd|shadow|sudoers`）+ 新增隐私路径（`~/.claude/settings.json`、`~/.claude.json`、`~/.dsh/.credentials.yaml`、`~/.config/gh/hosts.yml`、`~/.cc-switch/cc-switch.db`、`~/.orca/zimbra_cred.txt`、`~/.minimax/auth/**/auth.json`、`~/.docker/config.json`、`~/.codex/config.toml`、`~/.orca/*-api-key.enc`）；覆盖内容读取命令（`cat/head/tail/less/more/base64/xxd/strings/od/grep/rg/sed -n/awk`、`cp/scp/tar/zip/rsync` 以隐私文件为源、`sqlite3 <隐私库> select/.dump`、输入重定向 `<`、解释器 `open()/read_text()/readFileSync()` 实际读取）；② 环境/令牌输出（裸 `printenv/env/set/export/export -p/declare -x`、`security find-generic-password/find-internet-password/dump-keychain`、`gh auth token`、`pbpaste`、命令参数含 `$*_TOKEN/$*_SECRET/$*_PASSWORD/$*_API_KEY/$*PRIVATE_KEY/$*CREDENTIALS` 或 `sk-/ghp_/github_pat_/xox/AKIA/AIza/Bearer ` 字面量、`export` 赋值含密钥/隐私路径）。`ls/stat/file/du/df/tree` 只输出元数据不 ask；`ssh -i ~/.ssh/id_rsa`/`IdentityFile=` 认证身份不算泄露；脚本字符串常量/编辑内容不算。通过 `[deny].disabled` 禁用 |
+| `ask.privacy_leak` | 读取/打印/复制/导出本地凭据或环境 token：① 既有敏感路径（`~/.ssh`、`~/.aws`、`~/.gnupg`、`id_rsa/id_ed25519/id_ecdsa/id_dsa`、非示例 `.env`、`.netrc`、`.git-credentials`、`/etc/passwd|shadow|sudoers`）+ 新增隐私路径（`~/.claude/settings.json`、`~/.claude.json`、`~/.dsh/.credentials.yaml`、`~/.config/gh/hosts.yml`、`~/.cc-switch/cc-switch.db`、`~/.orca/zimbra_cred.txt`、`~/.minimax/auth/**/auth.json`、`~/.docker/config.json`、`~/.codex/config.toml`、`~/.orca/*-api-key.enc`）；备份变体（`*.bak*`、`*.backup*`、`settings.local.json`）与目录级内容读取/复制/打包（`~/.config/gh`、`~/.minimax/auth`、`~/.dsh`、`~/.cc-switch`、`~/.claude`、`~/.codex`、整个 `~/.orca`；`ls/stat/du` 元数据与 `~/.claude/projects` 等非配置子目录不触发）；覆盖内容读取命令（`cat/head/tail/less/more/base64/xxd/strings/od/grep/rg/sed -n/awk/jq/yq/plutil/bat`、`cp/scp/tar/zip/rsync` 以隐私文件/目录为源、`sqlite3 <隐私库> select/.dump`、输入重定向 `<`、解释器 `open()/read_text()/readFileSync()` 实际读取、脚本读取敏感环境变量/整包 env、脚本 `os.remove/unlink/rmtree/Path.unlink/fs.unlinkSync/fs.rmSync` 删除隐私路径）；② 环境/令牌输出（裸 `printenv/env/set/export/export -p/declare -x`、`security find-generic-password/find-internet-password/dump-keychain`、`gh auth token`、`pbpaste`、命令参数含 `$*_TOKEN/$*_SECRET/$*_PASSWORD/$*_API_KEY/$*PRIVATE_KEY/$*CREDENTIALS` 或 `sk-/ghp_/github_pat_/xox/AKIA/AIza/Bearer ` 字面量、`export` 赋值含密钥/隐私路径）。`ls/stat/file/du/df/tree` 只输出元数据不 ask；`ssh -i ~/.ssh/id_rsa`/`IdentityFile=` 认证身份不算泄露；脚本字符串常量/编辑内容不算。通过 `[deny].disabled` 禁用 |
 | `ask.os_harm_script` | 非 shell 解释器脚本高置信度 OS 危害：剥离注释/字符串后，真实 `os.system`/`subprocess.run`/`Popen`/反引号等执行 `rm -rf /`、`rm -rf /etc`、`mkfs`、`dd of=/dev/...`、`shutdown/reboot`、`chmod/chown -R` 根/系统目录，或 `shutil.rmtree` 目标为 `/`、`~`、`/home/<user>`、`/Users/<user>`、系统关键目录；`python3 -c 'os.system(...)'` 同样覆盖。字符串常量、注释、编辑脚本里的 `rm -rf /`、fork bomb、`~/.ssh/id_rsa` 等不触发。通过 `[deny].disabled` 禁用 |
 | `ask.system_write` | 向系统关键路径（`/etc`、`/usr`、`/Library`、`/Applications`、`/private/etc` 等）写入/重定向/复制/移动/创建/修改权限（`>`/`>>`、`cp/mv/install/ln/touch/truncate/mkdir/rmdir/unlink/rm/tee/sed -i/chmod/chown/chgrp/curl -o/wget -O/dd of/sqlite .backup`），含 `mkdir /tmp/../etc/x` 这类词法规范化解析；灾难性 `rm -rf /`、`~` 仍走 deny 而非本规则。通过 `[deny].disabled` 禁用 |
 
@@ -330,7 +330,7 @@ cmd-guard lint --json
 | 规则 id | 覆盖内容 |
 | --- | --- |
 | `allow.readonly` | 只读命令：`ls`、`cat`、`head`、`tail`、`rg`、`grep`、`find`（不含 `-delete/-exec/-ok/-fprint*`）、`pwd`、`wc`、`which`、`stat`、`file`（不含 `-C`）、`du`、`df`、`uname`、`whoami`、`id`、`date`（不含 `-s`）、`realpath`、`readlink`、`basename`、`dirname`、`tree`（不含 `-o`）、`diff`、`cmp`、`comm`、`sort`（不含 `-o/--compress-program`）、`uniq`、`tr`、`cut`、`column`、`nl`、`rev`、`tac`、`fold`、`fmt`、`paste`、`join`、`od`、`hexdump`、`strings`、`xxd`、`md5sum`/`sha*sum`、`cksum`、`type`、`groups`、`hostname`、`ps`、`lsof`、`lscpu`、`lsblk` 等；`free`（拒绝 `-s/-c` 等循环参数）、`vmstat`（仅常见只读标志与数字间隔/次数）；`true/false/:/test/[`；`command -v/-V` |
-| `allow.script_exec` | python/python3/python3.x/pypy、perl、ruby、node、php、lua 解释器执行内联代码或脚本文件（`python3 - <<'EOF'`、`python3 -I - <<'PY'`、`python3 -c '...'`、`python3 script.py`、`.venv/bin/python main.py`、`/usr/bin/python3`、`node -e`、`perl -e` 等）；高置信度静态预检通过后直接放行，不调用模型；字符串/注释中的 `rm -rf /`、fork bomb、`~/.ssh/id_rsa`、`.env`、`GITHUB_TOKEN` 不算风险。检测到真实 OS 危害/凭据读取时跳过本规则并交给 `ask.os_harm_script` / `ask.privacy_leak` |
+| `allow.script_exec` | python/python3/python3.x/pypy、perl、ruby、node、php、lua 解释器执行内联代码或脚本文件（`python3 - <<'EOF'`、`python3 -I - <<'PY'`、`python3 -c '...'`、`python3 script.py`、`.venv/bin/python main.py`、`/usr/bin/python3`、`node -e`、`perl -e` 等）；高置信度静态预检通过后直接放行，不调用模型；字符串/注释中的 `rm -rf /`、fork bomb、`~/.ssh/id_rsa`、`.env`、`GITHUB_TOKEN` 不算风险。检测到真实 OS 危害、凭据读取、敏感环境变量读取或删除隐私路径时跳过本规则并交给 `ask.os_harm_script` / `ask.privacy_leak` |
 | `allow.cd` | `cd`（无副作用） |
 | `allow.echo` | 无输出重定向（丢弃到 `/dev/null` 除外）且不含密钥变量/令牌字面量的 `echo` / `printf` |
 | `allow.git_readonly` | `git status/diff/log/show/blame/rev-parse/ls-files/ls-tree/describe/shortlog/name-rev/merge-base/show-ref/for-each-ref/check-ignore/count-objects/cat-file/grep/version`；只读 `branch`（无位置参数且无 `-d/-D/-m/-M/-c/-C/-f/...`）、`tag -l/--list/...`、`remote -v/show/get-url`、`config --get/--list/...`、`stash list/show`、`reflog`（非 expire/delete）、`worktree list`、`submodule status` |
@@ -549,9 +549,10 @@ cargo build --release
   `deny.rm_rf_root` 扩展系统目录、`allow.rm_safe`/`allow.local_write`/`allow.window_capture`/
   `allow.process_control`/`allow.package_manager`/`allow.git_any`/`allow.gh`/`allow.build_deploy`/
   `allow.network_download`/`allow.sqlite3_backup`/`allow.orca` 样本、`deny.network_attack` 与 nmap 边界、
-  `allow.script_exec` 内联/heredoc/脚本文件与字符串常量不误判、脚本真实 OS 危害/凭据读取
-  （`ask.os_harm_script`/`ask.privacy_leak`）、隐私路径/环境令牌泄露与元数据豁免、git 项目内隐私 ask
-  优先级、系统目录写入 `ask.system_write`、解析失败默认放行但 deny 仍生效。
+  `allow.script_exec` 内联/heredoc/脚本文件与字符串常量不误判、脚本真实 OS 危害/凭据读取/环境变量
+  token 访问/删除隐私路径（`ask.os_harm_script`/`ask.privacy_leak`）、隐私路径备份与目录读取、jq/plutil/bat/yq、
+  环境令牌泄露与元数据豁免、git 项目内隐私 ask 优先级、系统目录写入 `ask.system_write`、
+  解析失败默认放行但 deny 仍生效。
 - **policy.rs**：TOML 解析、缺省值、自定义 deny/allow、deny 优先级、禁用内置规则（禁用后走默认 allow）、
   非法正则 fail-safe ask、`defaults.decision=allow` 合法且 lint 通过、`lint` 各类冲突/警告。
 - **llm.rs**：stub 复核、模型不能翻 deny、主人消息不能覆盖规则 deny、owner_messages 传递、
