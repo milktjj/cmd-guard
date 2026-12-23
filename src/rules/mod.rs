@@ -34,6 +34,8 @@ pub struct Defaults {
     pub llm_review: bool,
     /// 是否只处理 Bash 工具（默认 true）。
     pub bash_only: bool,
+    /// 当前目录位于 git 仓库内时，非 deny 命令默认放行（默认 true）。
+    pub allow_in_git_project: bool,
 }
 
 impl Default for Defaults {
@@ -42,6 +44,7 @@ impl Default for Defaults {
             decision: Decision::Ask,
             llm_review: true,
             bash_only: true,
+            allow_in_git_project: true,
         }
     }
 }
@@ -411,6 +414,32 @@ pub(crate) fn evaluate_rules_inner(
         });
     }
 
+    // 4.5) git 项目内默认放行：全局/逐段 deny、token 外发、parse_failed 均已通过后，
+    // 只要 cwd 位于 git 仓库（向上找 .git 目录或文件），非危险命令直接 allow。
+    if policy.defaults.allow_in_git_project
+        && !policy
+            .allow
+            .disabled
+            .iter()
+            .any(|d| d == "allow.git_project")
+        && in_git_project(cwd)
+    {
+        for v in seg_verdicts.iter_mut() {
+            if v.decision.is_none() {
+                v.decision = Some(Decision::Allow);
+                v.rule = Some("allow.git_project".to_string());
+                v.reason = "当前目录位于 git 项目内，非危险操作默认放行".to_string();
+            }
+        }
+        return Ok(RuleEvaluation {
+            decision: Some(Decision::Allow),
+            rule: Some("allow.git_project".to_string()),
+            reason: "当前目录位于 git 项目内，非危险操作默认放行".to_string(),
+            segments: seg_verdicts,
+            parse_failed: false,
+        });
+    }
+
     // 5) 逐段 allow：所有段都 allow 才整体 allow。
     let mut all_allowed = !parsed.segments.is_empty();
     let mut allow_rules: Vec<String> = Vec::new();
@@ -468,6 +497,20 @@ pub(crate) fn evaluate_rules_inner(
         segments: seg_verdicts,
         parse_failed: false,
     })
+}
+
+/// 当前目录是否位于 git 仓库内（向上查找 `.git` 目录或文件）。
+pub fn in_git_project(cwd: &Path) -> bool {
+    let mut cur = cwd;
+    loop {
+        if cur.join(".git").exists() {
+            return true;
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => return false,
+        }
+    }
 }
 
 fn truncate_for_reason(s: &str, max: usize) -> String {

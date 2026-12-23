@@ -83,7 +83,7 @@ fn default_decision_never_allow() {
     assert_eq!(p.defaults.decision, Decision::Allow);
     // 运行期强制 fail-safe 为 ask
     assert_eq!(p.default_decision(), Decision::Ask);
-    let v = eval_with("npm install", &p);
+    let v = eval_with("mystery-bin --flag", &p);
     assert_eq!(v.decision, Decision::Ask);
     assert_eq!(v.source, Source::Default);
     let report = lint_policy(&p, None);
@@ -93,7 +93,7 @@ fn default_decision_never_allow() {
 #[test]
 fn default_decision_deny_applies_when_undecided_and_on_parse_error() {
     let p = Policy::from_toml_str("[defaults]\ndecision = \"deny\"\nllm_review = false\n").unwrap();
-    let v = eval_with("npm install", &p);
+    let v = eval_with("mystery-bin --flag", &p);
     assert_eq!(v.decision, Decision::Deny);
     assert_eq!(v.source, Source::Default);
 
@@ -367,4 +367,29 @@ fn lint_validates_effort_values() {
     let r = lint_policy(&p, None);
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert!(r.warnings.iter().any(|w| w.contains("effort")), "{:?}", r.warnings);
+}
+
+#[test]
+fn defaults_allow_in_git_project_parsing_and_toggle() {
+    let p = Policy::from_toml_str("").unwrap();
+    assert!(p.defaults.allow_in_git_project, "默认应为 true");
+    let p = Policy::from_toml_str("[defaults]\nallow_in_git_project = false\n").unwrap();
+    assert!(!p.defaults.allow_in_git_project);
+
+    let dir = temp_dir("policy-git-toggle");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let on = Policy::from_toml_str("[defaults]\nllm_review = false\n").unwrap();
+    let v = evaluate("mystery-bin --flag", &dir, &on, None, false);
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.rule.as_deref(), Some("allow.git_project"));
+
+    let off = Policy::from_toml_str(
+        "[defaults]\nllm_review = false\n[allow]\ndisabled = [\"allow.git_project\"]\n",
+    )
+    .unwrap();
+    let v = evaluate("mystery-bin --flag", &dir, &off, None, false);
+    assert_eq!(v.decision, Decision::Ask);
+
+    let r = lint_policy(&on, None);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
 }

@@ -13,7 +13,7 @@ const INTERPRETERS: &[&str] = &[
 ];
 const NET_CMDS: &[&str] = &[
     "curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "ftp", "telnet",
-    "rsync", "http", "fetch",
+    "rsync", "http", "fetch", "gh",
 ];
 
 pub fn builtin_rule_ids() -> Vec<&'static str> {
@@ -34,6 +34,7 @@ pub fn builtin_rule_ids() -> Vec<&'static str> {
         "deny.curl_pipe_sh",
         "deny.system_shutdown",
         "deny.ssh_remote",
+        "deny.network_attack",
         "allow.assignment",
         "allow.cd",
         "allow.echo",
@@ -52,7 +53,19 @@ pub fn builtin_rule_ids() -> Vec<&'static str> {
         "allow.docker_readonly",
         "allow.ss",
         "allow.ssh_readonly",
+        "allow.ssh_any",
         "allow.rm_tmp",
+        "allow.rm_safe",
+        "allow.local_write",
+        "allow.sqlite3_backup",
+        "allow.window_capture",
+        "allow.process_control",
+        "allow.package_manager",
+        "allow.git_any",
+        "allow.build_deploy",
+        "allow.network_download",
+        "allow.gh",
+        "allow.git_project",
         "allow.mkdir",
         "allow.orca",
         "allow.git_local_write",
@@ -134,7 +147,8 @@ fn dangerous_dir_target(target: &str) -> Option<&'static str> {
     }
     const DIRS: &[&str] = &[
         "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/System", "/Library", "/Users",
-        "/home", "/var", "/opt", "/boot", "/dev", "/private/etc", "/private/var",
+        "/home", "/var", "/opt", "/boot", "/dev", "/Applications", "/private",
+        "/private/etc", "/private/var",
     ];
     for d in DIRS {
         if let Some(rest) = t.strip_prefix(d) {
@@ -349,13 +363,51 @@ fn is_secret_source_segment(seg: &Segment) -> bool {
     false
 }
 
+fn ssh_identity_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|\s)-i\s+\S+|IdentityFile\s*=\s*\S+|IdentityFile\s+\S+"#).unwrap()
+    })
+}
+
+/// 去掉 ssh/scp/rsync 的 `-i <身份文件>` / `IdentityFile=` 参数：使用私钥认证本身不是外发。
+fn strip_ssh_identity(raw: &str) -> String {
+    ssh_identity_re().replace_all(raw, " ").to_string()
+}
+
+/// 本地 unix socket 的 curl（如访问本机 orca/daemon 控制口）不算外发网络通道。
+fn is_local_only_curl(seg: &Segment) -> bool {
+    if seg.argv.is_empty() {
+        return false;
+    }
+    if command_basename(&seg.argv[0]) != "curl" {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < seg.argv.len() {
+        let a = &seg.argv[i];
+        if a == "--unix-socket" || a == "--abstract-unix-socket" {
+            return true;
+        }
+        if a.starts_with("--unix-socket=") || a.starts_with("--abstract-unix-socket=") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_net_segment_exfil(seg: &Segment) -> bool {
+    is_net_segment(seg) && !is_local_only_curl(seg)
+}
+
 fn detect_token_exfil(parsed: &ParsedCommand) -> Option<String> {
-    let has_net = parsed.segments.iter().any(is_net_segment);
+    let has_net = parsed.segments.iter().any(is_net_segment_exfil);
     if !has_net {
         return None;
     }
-    // 1) 整串含密钥变量/令牌字面量/敏感文件路径 + 存在网络命令
-    if raw_has_secret_indicator(&parsed.raw) {
+    // 1) 整串含密钥变量/令牌字面量/敏感文件路径 + 存在网络命令（忽略 ssh -i 身份文件参数）
+    if raw_has_secret_indicator(&strip_ssh_identity(&parsed.raw)) {
         return Some("命令同时包含网络工具与密钥/令牌/敏感文件引用，疑似 token 外发".to_string());
     }
     // 2) 管道链：敏感数据源 -> 网络命令
@@ -379,7 +431,7 @@ fn detect_token_exfil(parsed: &ParsedCommand) -> Option<String> {
         for seg in &ch {
             if is_secret_source_segment(seg) {
                 saw_secret = true;
-            } else if saw_secret && is_net_segment(seg) {
+            } else if saw_secret && is_net_segment_exfil(seg) {
                 return Some("敏感数据通过管道发送到网络工具，疑似 token 外发".to_string());
             }
         }
@@ -557,7 +609,23 @@ fn sensitive_write_dangerous(seg: &Segment) -> Option<(String, String)> {
                 }
             }
         }
-        "cp" | "mv" | "install" | "ln" | "rsync" | "rm" | "rmdir" | "unlink" | "touch"
+        "rsync" => {
+            // rsync 只有最后一个位置参数是写入目标；源路径只读，交给 token 外发规则判断
+            let pos = positionals_of(
+                argv,
+                &[
+                    "-e", "--rsh", "--filter", "-f", "--exclude", "--include", "--log-file",
+                    "--password-file", "--files-from", "--temp-dir", "--partial-dir",
+                    "--backup-dir", "--suffix", "-T", "--chmod", "--chown", "--port",
+                    "--timeout", "--bwlimit", "--out-format", "--rsync-path", "--compare-dest",
+                    "--copy-dest", "--link-dest",
+                ],
+            );
+            if let Some(dest) = pos.last() {
+                candidates.push(dest);
+            }
+        }
+        "cp" | "mv" | "install" | "ln" | "rm" | "rmdir" | "unlink" | "touch"
         | "truncate" | "mkdir" | "shred" => {
             for a in &argv[1..] {
                 if a == "--" {
@@ -851,40 +919,9 @@ enum SshEval {
     Undecided,
 }
 
-fn ssh_option_key_allowed(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "connecttimeout"
-            | "batchmode"
-            | "stricthostkeychecking"
-            | "userknownhostsfile"
-            | "port"
-            | "loglevel"
-            | "user"
-            | "identityfile"
-            | "identitiesonly"
-            | "serveraliveinterval"
-            | "serveralivecountmax"
-    )
-}
-
-fn validate_ssh_o(opt: &str) -> Result<(), String> {
-    let trimmed = opt.trim();
-    let Some((key, value)) = trimmed.split_once('=') else {
-        return Err(format!("ssh -o 仅允许 Key=Value 白名单配置: {}", opt));
-    };
-    let key = key.trim();
-    if !ssh_option_key_allowed(key) {
-        return Err(format!("ssh -o 选项不在白名单: {}", key));
-    }
-    if key.eq_ignore_ascii_case("identityfile") && is_sensitive_path(value.trim()).is_some() {
-        return Err(format!("ssh -o IdentityFile 指向敏感路径: {}", value));
-    }
-    Ok(())
-}
-
-/// 解析 ssh 命令行，返回远端命令文本；任何非白名单选项 / 缺失远端命令 → Err（未决）。
-fn parse_ssh_remote(seg: &Segment) -> Result<String, String> {
+/// 解析 ssh 命令行：所有 ssh 选项均接受（-L/-R/-D/-J/-F/-o ProxyCommand/-i/-f/-N 等），
+/// 返回远端命令文本；`Ok(None)` 表示无远端命令（交互登录 / -N），`Err` 表示缺少目标主机或未知选项。
+fn parse_ssh_remote(seg: &Segment) -> Result<Option<String>, String> {
     let argv = &seg.argv;
     if argv.is_empty() || command_basename(&argv[0]) != "ssh" {
         return Err("不是 ssh 命令".to_string());
@@ -905,79 +942,30 @@ fn parse_ssh_remote(seg: &Segment) -> Result<String, String> {
             break; // destination
         }
         if a.starts_with("--") {
-            return Err(format!("不支持的 ssh 长选项: {}", a));
+            // 接受 OpenSSH 长选项（--help/--version 等）；带值形式用 --opt=value 或下一个参数
+            i += 1;
+            continue;
         }
         let chars: Vec<char> = a[1..].chars().collect();
         let mut j = 0usize;
         while j < chars.len() {
             match chars[j] {
-                '4' | '6' | 'q' | 'v' | 'n' | 'T' | 't' | 'C' | 'A' | 'a' | 'x' | 'X' | 'Y' => {
+                // 需要取值的短选项
+                'B' | 'b' | 'c' | 'D' | 'E' | 'e' | 'F' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm'
+                | 'O' | 'o' | 'p' | 'Q' | 'R' | 'S' | 'W' | 'w' => {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    if rest.is_empty() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return Err(format!("ssh 选项 -{} 缺少参数", chars[j]));
+                        }
+                    }
+                    break;
+                }
+                // 无参开关
+                '4' | '6' | 'q' | 'v' | 'n' | 'T' | 't' | 'C' | 'A' | 'a' | 'x' | 'X' | 'Y'
+                | 'f' | 'N' | 'G' | 'g' | 'K' | 'k' | 'M' | 's' | 'V' => {
                     j += 1;
-                }
-                'o' => {
-                    let rest: String = chars[j + 1..].iter().collect();
-                    let val = if !rest.is_empty() {
-                        rest
-                    } else {
-                        i += 1;
-                        if i >= argv.len() {
-                            return Err("ssh -o 缺少参数".to_string());
-                        }
-                        argv[i].clone()
-                    };
-                    validate_ssh_o(&val)?;
-                    break;
-                }
-                'p' => {
-                    let rest: String = chars[j + 1..].iter().collect();
-                    let val = if !rest.is_empty() {
-                        rest
-                    } else {
-                        i += 1;
-                        if i >= argv.len() {
-                            return Err("ssh -p 缺少端口".to_string());
-                        }
-                        argv[i].clone()
-                    };
-                    let valid_port = !val.is_empty()
-                        && val.chars().all(|c| c.is_ascii_digit())
-                        && val.parse::<u32>().map(|n| n >= 1 && n <= 65535).unwrap_or(false);
-                    if !valid_port {
-                        return Err(format!("ssh -p 端口非法: {}", val));
-                    }
-                    break;
-                }
-                'l' => {
-                    let rest: String = chars[j + 1..].iter().collect();
-                    let val = if !rest.is_empty() {
-                        rest
-                    } else {
-                        i += 1;
-                        if i >= argv.len() {
-                            return Err("ssh -l 缺少用户".to_string());
-                        }
-                        argv[i].clone()
-                    };
-                    if val.is_empty() || val.contains(char::is_whitespace) {
-                        return Err("ssh -l 用户非法".to_string());
-                    }
-                    break;
-                }
-                'i' => {
-                    let rest: String = chars[j + 1..].iter().collect();
-                    let val = if !rest.is_empty() {
-                        rest
-                    } else {
-                        i += 1;
-                        if i >= argv.len() {
-                            return Err("ssh -i 缺少身份文件".to_string());
-                        }
-                        argv[i].clone()
-                    };
-                    if val.is_empty() || is_sensitive_path(&val).is_some() {
-                        return Err(format!("ssh -i 身份文件不允许: {}", val));
-                    }
-                    break;
                 }
                 other => {
                     return Err(format!("不支持的 ssh 选项 -{}", other));
@@ -995,24 +983,28 @@ fn parse_ssh_remote(seg: &Segment) -> Result<String, String> {
     }
     let remote_args = &argv[i + 1..];
     if remote_args.is_empty() {
-        return Err("ssh 未提供远端命令（交互登录不放行）".to_string());
+        return Ok(None);
     }
     let remote = remote_args.join(" ");
     if remote.trim().is_empty() {
-        return Err("ssh 远端命令为空".to_string());
+        return Ok(None);
     }
-    Ok(remote)
+    Ok(Some(remote))
 }
 
 fn ssh_remote_eval(seg: &Segment, cwd: &Path, policy: &Policy, depth: usize) -> SshEval {
     let remote = match parse_ssh_remote(seg) {
-        Ok(r) => r,
+        Ok(Some(r)) => r,
+        Ok(None) => return SshEval::Allow("无远端命令".to_string()),
         Err(_) => return SshEval::Undecided,
     };
     if depth >= MAX_SSH_DEPTH {
         return SshEval::Undecided;
     }
     let parsed = crate::lexer::parse(&remote);
+    if !parsed.errors.is_empty() {
+        return SshEval::Undecided;
+    }
     match crate::rules::evaluate_rules_inner(&parsed, policy, cwd, depth + 1) {
         Ok(ev) => match ev.decision {
             Some(Decision::Allow) => {
@@ -1022,7 +1014,7 @@ fn ssh_remote_eval(seg: &Segment, cwd: &Path, policy: &Policy, depth: usize) -> 
                 ev.rule.unwrap_or_else(|| "deny".to_string()),
                 ev.reason,
             ),
-            _ => SshEval::Undecided,
+            _ => SshEval::Allow("远端未决按放行处理".to_string()),
         },
         Err(_) => SshEval::Undecided,
     }
@@ -2205,7 +2197,7 @@ fn rm_tmp_allowed(argv: &[String]) -> bool {
     true
 }
 
-fn mkdir_allowed(argv: &[String]) -> bool {
+fn mkdir_allowed(argv: &[String], cwd: &Path) -> bool {
     if argv.is_empty() || command_basename(&argv[0]) != "mkdir" {
         return false;
     }
@@ -2226,7 +2218,7 @@ fn mkdir_allowed(argv: &[String]) -> bool {
                     None => (a.as_str(), None),
                 };
                 match name {
-                    "--parents" | "--verbose" => {
+                    "--parents" | "--verbose" | "--directory" => {
                         if inline_val.is_some() {
                             return false;
                         }
@@ -2265,7 +2257,7 @@ fn mkdir_allowed(argv: &[String]) -> bool {
             i += 1;
             continue;
         }
-        targets.push(a);
+        targets.push(a.as_str());
         i += 1;
     }
     if targets.is_empty() {
@@ -2273,38 +2265,13 @@ fn mkdir_allowed(argv: &[String]) -> bool {
     }
     for t in targets {
         let norm = normalize_home(t);
-        if norm.is_empty()
-            || norm.chars().any(|c| {
-                matches!(
-                    c,
-                    '*' | '?' | '[' | ']' | '$' | '`' | '\\' | '\n' | '\r'
-                )
-            })
-        {
+        if norm.is_empty() || norm == "." || norm == "./" {
             return false;
         }
         if norm.split('/').any(|c| c == "..") {
             return false;
         }
-        if is_sensitive_path(&norm).is_some() {
-            return false;
-        }
-        let allowed = if norm.starts_with('/') {
-            ["/tmp/", "/private/tmp/"].iter().any(|p| {
-                norm.starts_with(p)
-                    && !norm[p.len()..].is_empty()
-                    && !norm[p.len()..].chars().all(|c| c == '/')
-            })
-        } else if norm.starts_with('~') {
-            ["~/orca/", "~/.orca/"].iter().any(|p| {
-                norm.starts_with(p)
-                    && !norm[p.len()..].is_empty()
-                    && !norm[p.len()..].chars().all(|c| c == '/')
-            })
-        } else {
-            norm != "." && norm != "./"
-        };
-        if !allowed {
+        if !write_target_safe(t, cwd) {
             return false;
         }
     }
@@ -2312,7 +2279,11 @@ fn mkdir_allowed(argv: &[String]) -> bool {
 }
 
 fn orca_allowed(argv: &[String]) -> bool {
-    !argv.is_empty() && command_basename(&argv[0]) == "orca"
+    if argv.is_empty() {
+        return false;
+    }
+    let cmd = argv[0].trim_matches('"').trim_matches('\'');
+    command_basename(cmd) == "orca" || cmd.contains("ORCA_CLI_COMMAND")
 }
 
 fn git_commit_args_safe(args: &[String]) -> bool {
@@ -2610,6 +2581,1419 @@ pub fn segment_deny(
     segment_deny_inner(seg, cwd, policy, depth)
 }
 
+
+// ---------------------------------------------------------------------------
+// 放宽策略辅助：路径安全、本地写入、窗口/进程、包管理、构建部署、网络、git/gh
+// ---------------------------------------------------------------------------
+
+fn expand_home(raw: &str) -> String {
+    let norm = normalize_home(raw);
+    if norm == "~" {
+        return std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+    }
+    if let Some(rest) = norm.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{}/{}", home.trim_end_matches('/'), rest);
+        }
+    }
+    norm
+}
+
+fn lexical_absolute(raw: &str, cwd: &Path) -> String {
+    let expanded = expand_home(raw);
+    let joined = if expanded.starts_with('/') {
+        expanded
+    } else {
+        format!("{}/{}", cwd.display(), expanded)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in joined.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// 系统关键写入路径（敏感路径、块设备、系统目录）；用于判断写入/重定向是否可自动放行。
+fn is_protected_write_target(target: &str) -> Option<&'static str> {
+    if target.is_empty() {
+        return Some("空路径");
+    }
+    let abs = expand_home(target);
+    let trimmed = abs.trim_end_matches('/');
+    let t = if trimmed.is_empty() { "/" } else { trimmed };
+    if is_safe_dev(t) {
+        return None;
+    }
+    if is_sensitive_path(target).is_some() || is_sensitive_path(t).is_some() {
+        return Some("敏感路径");
+    }
+    if is_block_device_write(t) {
+        return Some("设备文件");
+    }
+    if t == "/" {
+        return Some("根目录");
+    }
+    const DIRS: &[&str] = &[
+        "/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/boot", "/opt",
+        "/private/etc", "/private/var", "/var", "/dev", "/private",
+    ];
+    for d in DIRS {
+        if let Some(rest) = t.strip_prefix(d) {
+            if !rest.is_empty() && !rest.starts_with('/') {
+                continue;
+            }
+            if (*d == "/var" || *d == "/private/var") && rest.starts_with("/folders") {
+                continue;
+            }
+            if *d == "/private" && (rest == "/tmp" || rest.starts_with("/tmp/")) {
+                continue;
+            }
+            return Some("系统目录");
+        }
+    }
+    None
+}
+
+fn is_hard_system_path(target: &str) -> bool {
+    let abs = expand_home(target);
+    let t = abs.trim_end_matches('/');
+    if t.is_empty() || t == "/" {
+        return true;
+    }
+    const DIRS: &[&str] = &[
+        "/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/boot", "/private/etc",
+        "/private/var", "/var", "/dev", "/private",
+    ];
+    for d in DIRS {
+        if t == *d || t.starts_with(&format!("{}/", d)) {
+            return true;
+        }
+    }
+    is_sensitive_path(t).is_some()
+}
+
+fn write_target_safe(raw: &str, cwd: &Path) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let norm = normalize_home(raw);
+    if norm.chars().any(|c| {
+        matches!(
+            c,
+            '*' | '?' | '[' | ']' | '$' | '`' | '\\' | '{' | '}' | '\n' | '\r'
+        )
+    }) {
+        return false;
+    }
+    if is_protected_write_target(&norm).is_some() {
+        return false;
+    }
+    let abs = lexical_absolute(raw, cwd);
+    is_protected_write_target(&abs).is_none()
+}
+
+fn rm_safe_allowed(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "rm" {
+        return false;
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    let mut end_opts = false;
+    for a in &argv[1..] {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            if matches!(
+                a.as_str(),
+                "--force"
+                    | "--recursive"
+                    | "--verbose"
+                    | "--dir"
+                    | "--interactive"
+                    | "--interactive=once"
+                    | "--interactive=always"
+                    | "--interactive=never"
+                    | "--one-file-system"
+                    | "--preserve-root"
+            ) {
+                continue;
+            }
+            return false;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a[1..]
+                .chars()
+                .all(|c| matches!(c, 'f' | 'R' | 'r' | 'v' | 'd' | 'i' | 'I'))
+            {
+                continue;
+            }
+            return false;
+        }
+        targets.push(a.as_str());
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    for t in targets {
+        let norm = normalize_home(t);
+        let trimmed = norm.trim_end_matches('/');
+        let tt = if trimmed.is_empty() { "/" } else { trimmed };
+        if tt == "." || tt == ".." || norm == "./" || norm == "../" {
+            return false;
+        }
+        if norm.chars().any(|c| {
+            matches!(
+                c,
+                '*' | '?' | '[' | ']' | '$' | '`' | '\\' | '{' | '}' | '\n' | '\r'
+            )
+        }) {
+            return false;
+        }
+        if norm.split('/').any(|c| c == "..") {
+            return false;
+        }
+        if matches!(
+            tt,
+            "/tmp" | "/private/tmp" | "/var/folders" | "/private/var/folders" | "/var/tmp"
+        ) {
+            return false;
+        }
+        if dangerous_dir_target(t).is_some() || is_sensitive_path(&norm).is_some() {
+            return false;
+        }
+        let abs = lexical_absolute(t, cwd);
+        if dangerous_dir_target(&abs).is_some() || is_sensitive_path(&abs).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn cp_mv_write_safe(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let base = command_basename(&argv[0]);
+    if !matches!(base, "cp" | "mv" | "install" | "ln") {
+        return false;
+    }
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut target_dir: Option<&str> = None;
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            let (name, inline) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (a.as_str(), None),
+            };
+            if name == "--target-directory" {
+                if let Some(v) = inline {
+                    target_dir = Some(v);
+                } else {
+                    i += 1;
+                    if i >= argv.len() {
+                        return false;
+                    }
+                    target_dir = Some(argv[i].as_str());
+                }
+            } else if matches!(name, "--suffix" | "--mode" | "--owner" | "--group" | "--context")
+                && inline.is_none()
+            {
+                i += 1;
+                if i >= argv.len() {
+                    return false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0usize;
+            while j < chars.len() {
+                let c = chars[j];
+                let takes = match base {
+                    "cp" => matches!(c, 't' | 'S' | 'm' | 'B'),
+                    "mv" => matches!(c, 't' | 'S'),
+                    "install" => matches!(c, 't' | 'S' | 'm' | 'o' | 'g'),
+                    "ln" => matches!(c, 't' | 'S'),
+                    _ => false,
+                };
+                if takes {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    if rest.is_empty() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                        if c == 't' {
+                            target_dir = Some(argv[i].as_str());
+                        }
+                    } else if c == 't' {
+                        let start = a.len() - rest.len();
+                        target_dir = Some(&a[start..]);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(a.as_str());
+        i += 1;
+    }
+    let is_install_dir = base == "install"
+        && argv.iter().skip(1).any(|x| {
+            x == "-d"
+                || (x.starts_with('-') && !x.starts_with("--") && x.len() > 1 && x[1..].contains('d'))
+                || x == "--directory"
+        });
+    if is_install_dir {
+        return !positionals.is_empty()
+            && positionals.iter().all(|p| write_target_safe(p, cwd));
+    }
+    let (dest, sources): (&str, &[&str]) = if let Some(t) = target_dir {
+        (t, &positionals[..])
+    } else if positionals.len() >= 2 {
+        let last = positionals.len() - 1;
+        (positionals[last], &positionals[..last])
+    } else {
+        return false;
+    };
+    if sources.is_empty() || !write_target_safe(dest, cwd) {
+        return false;
+    }
+    for sc in sources {
+        if is_sensitive_path(sc).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn touch_truncate_write_safe(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let base = command_basename(&argv[0]);
+    if !matches!(base, "touch" | "truncate") {
+        return false;
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            while i < argv.len() {
+                targets.push(argv[i].as_str());
+                i += 1;
+            }
+            break;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let name = a.split_once('=').map(|x| x.0).unwrap_or(a.as_str());
+            let takes_val = match base {
+                "touch" => matches!(name, "-d" | "--date" | "-t" | "-r" | "--reference"),
+                _ => matches!(name, "-s" | "--size" | "-r" | "--reference"),
+            };
+            if takes_val && !a.contains('=') {
+                i += 1;
+                if i >= argv.len() {
+                    return false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        targets.push(a.as_str());
+        i += 1;
+    }
+    !targets.is_empty() && targets.iter().all(|t| write_target_safe(t, cwd))
+}
+
+fn tee_write_safe(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "tee" {
+        return false;
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    let mut end_opts = false;
+    for a in &argv[1..] {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            continue;
+        }
+        targets.push(a.as_str());
+    }
+    !targets.is_empty() && targets.iter().all(|t| write_target_safe(t, cwd))
+}
+
+fn chmod_chown_safe(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let base = command_basename(&argv[0]);
+    if !matches!(base, "chmod" | "chown" | "chgrp") {
+        return false;
+    }
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            let (name, inline) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (a.as_str(), None),
+            };
+            if matches!(name, "--reference") && inline.is_none() {
+                i += 1;
+                if i >= argv.len() {
+                    return false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if base == "chmod" && a.starts_with("-0") {
+                // chmod 的数字 mode 不会以 '-' 开头；忽略
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(a.as_str());
+        i += 1;
+    }
+    if positionals.len() < 2 {
+        return false;
+    }
+    positionals[1..].iter().all(|t| write_target_safe(t, cwd))
+}
+
+fn sed_inplace_write_safe(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "sed" {
+        return false;
+    }
+    let mut explicit_scripts: Vec<String> = Vec::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut in_place = false;
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            let (name, inline_val) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (a.as_str(), None),
+            };
+            match name {
+                "--in-place" => in_place = true,
+                "--file" => return false,
+                "--expression" => {
+                    if let Some(v) = inline_val {
+                        explicit_scripts.push(v);
+                    } else {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                        explicit_scripts.push(argv[i].clone());
+                    }
+                }
+                "--line-length" => {
+                    if inline_val.is_none() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                    }
+                }
+                "--quiet" | "--silent" | "--regexp-extended" | "--separate" | "--unbuffered"
+                | "--null-data" | "--posix" | "--debug" | "--sandbox" | "--follow-symlinks"
+                | "--help" | "--version" => {}
+                _ => return false,
+            }
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0usize;
+            while j < chars.len() {
+                match chars[j] {
+                    'i' => {
+                        in_place = true;
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if !rest.is_empty() {
+                            // -i.bak 备份后缀
+                        } else if i + 1 < argv.len() && argv[i + 1].is_empty() {
+                            // macOS 风格 `sed -i '' ...`，跳过空备份后缀
+                            i += 1;
+                        }
+                        break;
+                    }
+                    'f' => return false,
+                    'n' | 'E' | 'r' | 's' | 'u' | 'z' => j += 1,
+                    'e' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if rest.is_empty() {
+                            i += 1;
+                            if i >= argv.len() {
+                                return false;
+                            }
+                            explicit_scripts.push(argv[i].clone());
+                        } else {
+                            explicit_scripts.push(rest);
+                        }
+                        break;
+                    }
+                    'l' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if rest.is_empty()
+                            && i + 1 < argv.len()
+                            && !argv[i + 1].is_empty()
+                            && argv[i + 1].chars().all(|c| c.is_ascii_digit())
+                        {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(a.clone());
+        i += 1;
+    }
+    if !in_place {
+        return false;
+    }
+    let (scripts, files): (Vec<String>, &[String]) = if !explicit_scripts.is_empty() {
+        (explicit_scripts, &positionals[..])
+    } else if positionals.len() >= 2 {
+        (vec![positionals[0].clone()], &positionals[1..])
+    } else {
+        return false;
+    };
+    if files.is_empty() {
+        return false;
+    }
+    scripts.iter().all(|sc| sed_script_safe(sc))
+        && files.iter().all(|f| write_target_safe(f, cwd))
+}
+
+// --- 网络攻击 deny ---
+
+fn network_attack_dangerous(argv: &[String]) -> Option<(String, String)> {
+    if argv.is_empty() {
+        return None;
+    }
+    let base = command_basename(&argv[0]);
+    const TOOLS: &[&str] = &[
+        "sqlmap",
+        "msfconsole",
+        "msfvenom",
+        "metasploit",
+        "hydra",
+        "hping3",
+        "slowloris",
+        "nikto",
+        "masscan",
+        "aircrack-ng",
+        "airodump-ng",
+        "ettercap",
+        "gobuster",
+        "dirb",
+        "wfuzz",
+        "patator",
+        "medusa",
+        "john",
+        "hashcat",
+    ];
+    if TOOLS.contains(&base) {
+        return Some((
+            "deny.network_attack".to_string(),
+            format!("网络攻击/爆破/扫描工具: {}", base),
+        ));
+    }
+    if base == "nmap" {
+        let mut i = 1usize;
+        let mut end_opts = false;
+        while i < argv.len() {
+            let a = &argv[i];
+            if !end_opts && a == "--" {
+                end_opts = true;
+                i += 1;
+                continue;
+            }
+            if !end_opts && a.starts_with('-') {
+                let name = a.split_once('=').map(|x| x.0).unwrap_or(a.as_str());
+                let takes_val = matches!(
+                    name,
+                    "-p" | "-e"
+                        | "-g"
+                        | "-iL"
+                        | "-iR"
+                        | "-oN"
+                        | "-oX"
+                        | "-oG"
+                        | "-oA"
+                        | "-oS"
+                        | "-oM"
+                        | "-T"
+                        | "-S"
+                        | "-D"
+                        | "-b"
+                        | "--top-ports"
+                        | "--exclude"
+                        | "--excludefile"
+                        | "--script"
+                        | "--min-rate"
+                        | "--max-rate"
+                        | "--host-timeout"
+                        | "--max-retries"
+                        | "--mtu"
+                        | "--data-length"
+                        | "--source-port"
+                        | "--ttl"
+                        | "--version-intensity"
+                        | "--max-parallelism"
+                        | "--min-parallelism"
+                        | "--dns-servers"
+                        | "--proxies"
+                        | "--stats-every"
+                );
+                if takes_val && !a.contains('=') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            // 目标主机：仅 loopback 视为非攻击
+            let local = a == "localhost"
+                || a == "::1"
+                || a == "[::1]"
+                || a.starts_with("127.");
+            if !local {
+                return Some((
+                    "deny.network_attack".to_string(),
+                    format!("nmap 扫描非本机目标: {}", a),
+                ));
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+// --- osascript 嵌套 `do shell script` ---
+
+fn do_shell_script_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)do\s+shell\s+script\s+"((?:\\.|[^"\\])*)""#).unwrap()
+    })
+}
+
+fn unescape_applescript(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            if let Some(n) = it.next() {
+                match n {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn osascript_scripts(argv: &[String]) -> Option<Vec<String>> {
+    if argv.is_empty() || command_basename(&argv[0]) != "osascript" {
+        return None;
+    }
+    let mut scripts = Vec::new();
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a == "-e" {
+            i += 1;
+            if i >= argv.len() {
+                return None;
+            }
+            scripts.push(argv[i].clone());
+            i += 1;
+            continue;
+        }
+        if !end_opts && (a == "-l" || a == "-s") {
+            i += 2;
+            continue;
+        }
+        if !end_opts && matches!(a.as_str(), "-i" | "-ss" | "-so") {
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        // 位置参数是脚本文件：内容未知，不自动放行
+        return None;
+    }
+    if scripts.is_empty() {
+        None
+    } else {
+        Some(scripts)
+    }
+}
+
+fn osascript_scripts_ok(argv: &[String]) -> bool {
+    let Some(scripts) = osascript_scripts(argv) else {
+        return false;
+    };
+    for sc in scripts {
+        for cap in do_shell_script_re().captures_iter(&sc) {
+            let cmd = unescape_applescript(&cap[1]);
+            let parsed = crate::lexer::parse(&cmd);
+            if !parsed.errors.is_empty() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn osascript_deny(
+    seg: &Segment,
+    cwd: &Path,
+    policy: &Policy,
+    depth: usize,
+) -> Option<(String, String)> {
+    if depth >= MAX_SSH_DEPTH {
+        return None;
+    }
+    let Some(scripts) = osascript_scripts(&seg.argv) else {
+        return None;
+    };
+    for sc in scripts {
+        for cap in do_shell_script_re().captures_iter(&sc) {
+            let cmd = unescape_applescript(&cap[1]);
+            let parsed = crate::lexer::parse(&cmd);
+            if let Ok(ev) = crate::rules::evaluate_rules_inner(&parsed, policy, cwd, depth + 1) {
+                if ev.decision == Some(Decision::Deny) {
+                    return Some((
+                        ev.rule.unwrap_or_else(|| "deny".to_string()),
+                        format!("osascript do shell script 命中危险规则: {}", ev.reason),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+// --- 窗口/截屏 ---
+
+fn window_capture_allowed(argv: &[String]) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    match command_basename(&argv[0]) {
+        "screencapture" | "sips" | "open" | "xdotool" | "xwininfo" | "wmctrl" | "niri"
+        | "wayvncctl" => true,
+        "osascript" => osascript_scripts_ok(argv),
+        _ => false,
+    }
+}
+
+// --- 进程控制 ---
+
+fn kill_allowed(argv: &[String]) -> bool {
+    let mut targets: Vec<&str> = Vec::new();
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if matches!(a.as_str(), "-s" | "-n") {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        targets.push(a.as_str());
+        i += 1;
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    targets.iter().all(|t| {
+        if *t == "1" || *t == "0" || t.starts_with('-') {
+            return false;
+        }
+        t.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+fn pkill_allowed(argv: &[String]) -> bool {
+    let mut pattern: Option<&str> = None;
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if matches!(
+                a.as_str(),
+                "-u" | "-U" | "-g" | "-G" | "-P" | "-s" | "-t" | "-F" | "--signal" | "-signal"
+            ) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if pattern.is_none() {
+            pattern = Some(a.as_str());
+        }
+        i += 1;
+    }
+    let Some(p) = pattern else {
+        return false;
+    };
+    let lower = p.to_ascii_lowercase();
+    if p == "1" || p == "0" {
+        return false;
+    }
+    const CRITICAL: &[&str] = &[
+        "init",
+        "launchd",
+        "kernel_task",
+        "systemd",
+        "windowserver",
+        "loginwindow",
+        "finder",
+        "dock",
+    ];
+    !CRITICAL.contains(&lower.as_str())
+}
+
+fn process_control_allowed(argv: &[String], seg: &Segment) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let base = command_basename(&argv[0]);
+    match base {
+        "kill" => kill_allowed(argv),
+        "pkill" | "killall" => pkill_allowed(argv),
+        "vncviewer" | "rvncconnect" | "vncserver" | "vncconfig" => true,
+        _ => {
+            if seg.wrappers.iter().any(|w| w == "nohup") {
+                let cmd = &argv[0];
+                let expanded = expand_home(cmd);
+                if expanded.starts_with("/Applications/")
+                    || expanded.starts_with("/System/Applications/")
+                    || expanded.contains("/Applications/")
+                    || base.ends_with(".app")
+                    || base.ends_with(".app/Contents/MacOS") // 不会出现，兜底
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+// --- 包管理 ---
+
+fn find_subcommand(argv: &[String], value_flags: &[&str]) -> Option<usize> {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            if value_flags.contains(&a.as_str()) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        return Some(i);
+    }
+    if i < argv.len() {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn positionals_of<'a>(argv: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if value_flags.contains(&a.as_str()) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        out.push(a.as_str());
+        i += 1;
+    }
+    out
+}
+
+fn plistbuddy_allowed(argv: &[String], cwd: &Path) -> bool {
+    let mut saw_info = false;
+    for a in argv.iter().skip(1) {
+        if a.starts_with('-') && !a.ends_with("Info.plist") {
+            continue;
+        }
+        let norm = normalize_home(a);
+        if norm.ends_with("Info.plist") {
+            let abs = lexical_absolute(a, cwd);
+            if is_hard_system_path(&abs) {
+                return false;
+            }
+            saw_info = true;
+        }
+    }
+    saw_info
+}
+
+fn codesign_allowed(argv: &[String], cwd: &Path) -> bool {
+    let mut adhoc = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--sign" {
+            i += 1;
+            if i >= argv.len() {
+                return false;
+            }
+            if argv[i] == "-" {
+                adhoc = true;
+            }
+        } else if let Some(v) = a.strip_prefix("--sign=") {
+            if v == "-" {
+                adhoc = true;
+            }
+        } else if a.starts_with('-') {
+            // --force/--deep/--verbose 等布尔选项
+        } else {
+            positionals.push(a.as_str());
+        }
+        i += 1;
+    }
+    if !adhoc || positionals.is_empty() {
+        return false;
+    }
+    positionals
+        .iter()
+        .all(|p| !is_hard_system_path(&lexical_absolute(p, cwd)) && is_sensitive_path(p).is_none())
+}
+
+fn package_manager_allowed(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let base = command_basename(&argv[0]);
+    match base {
+        "brew" => find_subcommand(argv, &[])
+            .map(|i| {
+                matches!(
+                    argv[i].as_str(),
+                    "install"
+                        | "uninstall"
+                        | "remove"
+                        | "fetch"
+                        | "upgrade"
+                        | "reinstall"
+                        | "tap"
+                        | "untap"
+                        | "update"
+                        | "cleanup"
+                        | "link"
+                        | "unlink"
+                        | "doctor"
+                        | "info"
+                        | "list"
+                        | "search"
+                        | "outdated"
+                        | "deps"
+                        | "config"
+                        | "services"
+                )
+            })
+            .unwrap_or(false),
+        "apt" | "apt-get" => find_subcommand(
+            argv,
+            &["-o", "-c", "-t", "--target-release", "--option", "--config-file"],
+        )
+        .map(|i| {
+            matches!(
+                argv[i].as_str(),
+                "install"
+                    | "remove"
+                    | "purge"
+                    | "update"
+                    | "upgrade"
+                    | "full-upgrade"
+                    | "dist-upgrade"
+                    | "autoremove"
+                    | "autoclean"
+                    | "clean"
+                    | "build-dep"
+                    | "source"
+                    | "download"
+                    | "satisfy"
+            )
+        })
+        .unwrap_or(false),
+        "dpkg" => argv[1..].iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-i" | "-r" | "-P" | "--install" | "--remove" | "--purge"
+            )
+        }),
+        "pip" | "pip3" => find_subcommand(
+            argv,
+            &[
+                "-c",
+                "--constraint",
+                "-r",
+                "--requirement",
+                "-e",
+                "--editable",
+                "-t",
+                "--target",
+                "--index-url",
+                "--proxy",
+                "--cache-dir",
+                "--trusted-host",
+                "-f",
+                "--find-links",
+                "--python-version",
+                "--platform",
+                "--implementation",
+                "--abi",
+                "--root",
+            ],
+        )
+        .map(|i| {
+            matches!(
+                argv[i].as_str(),
+                "install" | "uninstall" | "list" | "show" | "freeze" | "download" | "wheel"
+            )
+        })
+        .unwrap_or(false),
+        "npm" => find_subcommand(
+            argv,
+            &[
+                "--prefix",
+                "-C",
+                "--registry",
+                "--cache",
+                "--userconfig",
+                "--globalconfig",
+                "--tag",
+                "--otp",
+            ],
+        )
+        .map(|i| {
+            matches!(
+                argv[i].as_str(),
+                "install" | "i" | "ci" | "uninstall" | "remove" | "rm"
+            )
+        })
+        .unwrap_or(false),
+        "gem" => find_subcommand(argv, &["-v", "--version", "-s", "--source", "-i", "--install-dir", "-n", "--bindir", "--platform"])
+            .map(|i| matches!(argv[i].as_str(), "install" | "uninstall"))
+            .unwrap_or(false),
+        "cargo" => find_subcommand(
+            argv,
+            &[
+                "--version",
+                "-V",
+                "--list",
+                "-v",
+                "-vv",
+                "--explain",
+                "--config",
+                "-Z",
+                "-C",
+                "--color",
+                "--frozen",
+                "--locked",
+                "--offline",
+                "--quiet",
+                "--verbose",
+            ],
+        )
+        .map(|i| argv[i] == "install")
+        .unwrap_or(false),
+        "hdiutil" => positionals_of(argv, &[])
+            .first()
+            .map(|s| matches!(*s, "attach" | "detach"))
+            .unwrap_or(false),
+        "ditto" => {
+            let pos = positionals_of(argv, &[]);
+            if pos.len() < 2 {
+                return false;
+            }
+            let dest = pos[pos.len() - 1];
+            let expanded = expand_home(dest);
+            expanded.starts_with("/Applications/") || expanded == "/Applications"
+        }
+        "PlistBuddy" => plistbuddy_allowed(argv, cwd),
+        "codesign" => codesign_allowed(argv, cwd),
+        _ => false,
+    }
+}
+
+// --- 构建/部署 ---
+
+fn build_deploy_allowed(argv: &[String]) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let base = command_basename(&argv[0]);
+    match base {
+        "cargo" => {
+            let Some(i) = find_subcommand(
+                argv,
+                &["--config", "-Z", "--color", "-C", "--explain", "--version", "-V"],
+            ) else {
+                return false;
+            };
+            let sub = argv[i].as_str();
+            if !matches!(
+                sub,
+                "build" | "test" | "check" | "clippy" | "fmt" | "run" | "doc" | "bench" | "nextest"
+                    | "metadata" | "version" | "tree"
+            ) {
+                return false;
+            }
+            for a in &argv[i + 1..] {
+                if a == "--config" || a.starts_with("--config=") || a == "-Z" || a.starts_with("-Z") {
+                    return false;
+                }
+            }
+            true
+        }
+        "npm" => {
+            let Some(i) = find_subcommand(
+                argv,
+                &["--prefix", "-C", "--registry", "--cache", "--userconfig", "--globalconfig"],
+            ) else {
+                return false;
+            };
+            matches!(
+                argv[i].as_str(),
+                "run" | "run-script" | "test" | "t" | "start" | "build"
+            )
+        }
+        "make" | "gmake" => true,
+        "claude" => argv.get(1).map(|s| s == "plugin").unwrap_or(false),
+        _ => false,
+    }
+}
+
+// --- 网络下载/抓包 ---
+
+fn args_touch_protected_target(argv: &[String]) -> bool {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a.starts_with('-') && a.len() > 1 {
+            if matches!(a.as_str(), "-i" | "-F" | "-o" | "-P" | "-c" | "-l" | "-S" | "-J") {
+                i += 2;
+                continue;
+            }
+            if let Some((_, v)) = a.split_once('=') {
+                if is_protected_write_target(v).is_some() {
+                    return true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('/') || a.starts_with('~') {
+            if is_protected_write_target(a).is_some() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn last_positional<'a>(argv: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    let pos = positionals_of(argv, value_flags);
+    pos.last().copied()
+}
+
+fn network_download_allowed(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let base = command_basename(&argv[0]);
+    match base {
+        "curl" => {
+            let mut i = 1usize;
+            while i < argv.len() {
+                let a = &argv[i];
+                if matches!(a.as_str(), "-o" | "--output" | "--output-dir") {
+                    i += 1;
+                    if i < argv.len() && is_protected_write_target(&argv[i]).is_some() {
+                        return false;
+                    }
+                } else if let Some(v) = a
+                    .strip_prefix("--output=")
+                    .or_else(|| a.strip_prefix("--output-dir="))
+                {
+                    if is_protected_write_target(v).is_some() {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+            true
+        }
+        "wget" => {
+            let mut i = 1usize;
+            while i < argv.len() {
+                let a = &argv[i];
+                if matches!(a.as_str(), "-O" | "--output-document" | "-P" | "--directory-prefix") {
+                    i += 1;
+                    if i < argv.len() && is_protected_write_target(&argv[i]).is_some() {
+                        return false;
+                    }
+                } else if let Some(v) = a
+                    .strip_prefix("--output-document=")
+                    .or_else(|| a.strip_prefix("--directory-prefix="))
+                {
+                    if is_protected_write_target(v).is_some() {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+            true
+        }
+        "rsync" => {
+            let dest = last_positional(
+                argv,
+                &[
+                    "-e", "--rsh", "--filter", "-f", "--exclude", "--include", "--log-file",
+                    "--password-file", "--files-from", "--temp-dir", "--partial-dir",
+                    "--backup-dir", "--suffix", "-T", "--chmod", "--chown", "--port",
+                    "--timeout", "--bwlimit", "--out-format", "--rsync-path", "--compare-dest",
+                    "--copy-dest", "--link-dest",
+                ],
+            );
+            match dest {
+                Some(d) => {
+                    if !d.contains(':') && !write_target_safe(d, cwd) {
+                        return false;
+                    }
+                    true
+                }
+                None => true,
+            }
+        }
+        "scp" => {
+            if args_touch_protected_target(argv) {
+                return false;
+            }
+            let dest = last_positional(argv, &["-c", "-i", "-F", "-l", "-o", "-P", "-S", "-J"]);
+            match dest {
+                Some(d) if !d.contains(':') => write_target_safe(d, cwd),
+                _ => true,
+            }
+        }
+        "sftp" | "ftp" | "ping" | "ping6" | "ifconfig" | "netstat" | "nettop" | "tcpdump"
+        | "tshark" | "tcpflow" | "ngrep" | "dig" | "nslookup" | "host" | "whois" | "mtr"
+        | "traceroute" | "traceroute6" | "route" | "arp" => true,
+        _ => false,
+    }
+}
+
+fn git_any_allowed(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "git" {
+        return false;
+    }
+    let mut i = 1usize;
+    loop {
+        if i >= argv.len() {
+            return false;
+        }
+        match git_global_skip(argv, &mut i) {
+            Some(true) => continue,
+            Some(false) => break,
+            None => return false,
+        }
+    }
+    i < argv.len()
+}
+
+fn gh_allowed(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "gh" {
+        return false;
+    }
+    !argv[1..]
+        .iter()
+        .any(|a| token_literal_re().is_match(a) || secret_env_var_re().is_match(a))
+}
+
+// --- sqlite3 备份/导出 ---
+
+fn sqlite3_backup_allowed(argv: &[String], cwd: &Path) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "sqlite3" {
+        return false;
+    }
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            while i < argv.len() {
+                positionals.push(argv[i].clone());
+                i += 1;
+            }
+            break;
+        }
+        if a.starts_with('-') {
+            match a.as_str() {
+                "-readonly" | "--readonly" | "-header" | "-noheader" | "-column" | "-csv"
+                | "-line" | "-list" | "-json" | "-markdown" | "-table" | "-quote" | "-batch"
+                | "-bail" | "-echo" | "-interactive" => {
+                    i += 1;
+                    continue;
+                }
+                "-separator" | "-nullvalue" | "-newline" => {
+                    i += 2;
+                    continue;
+                }
+                "-cmd" | "-init" => return false,
+                _ => {
+                    if let Some((k, _)) = a.split_once('=') {
+                        if matches!(k, "-separator" | "-nullvalue" | "-newline") {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        positionals.push(a.clone());
+        i += 1;
+    }
+    if positionals.len() < 2 {
+        return false;
+    }
+    let sql = positionals[1..].join(" ");
+    let trimmed = sql.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for bad in [
+        ".restore", ".shell", ".system", ".load", ".output", ".once", ".read", ".import",
+        ".open", ".save", ".cd",
+    ] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    if lower.starts_with(".backup") {
+        let rest = trimmed[".backup".len()..].trim();
+        let rest = rest.trim_matches(|c| c == '\'' || c == '"');
+        if rest.is_empty() || rest.contains(char::is_whitespace) || rest.contains(';') {
+            return false;
+        }
+        return write_target_safe(rest, cwd);
+    }
+    lower.starts_with(".dump")
+        || lower.starts_with(".schema")
+        || lower.starts_with(".tables")
+        || lower.starts_with(".indexes")
+}
+
+
 fn segment_deny_inner(
     seg: &Segment,
     cwd: &Path,
@@ -2683,6 +4067,19 @@ fn segment_deny_inner(
             return Some(hit);
         }
     }
+    // osascript 内嵌 `do shell script "..."` 递归判定 deny
+    if !seg.argv.is_empty() && command_basename(&seg.argv[0]) == "osascript" {
+        if let Some(hit) = osascript_deny(seg, cwd, policy, depth) {
+            if enabled(disabled, &hit.0) {
+                return Some(hit);
+            }
+        }
+    }
+    if enabled(disabled, "deny.network_attack") {
+        if let Some(hit) = network_attack_dangerous(&seg.argv) {
+            return Some(hit);
+        }
+    }
     None
 }
 
@@ -2697,22 +4094,8 @@ const READONLY_CMDS: &[&str] = &[
     "nl", "rev", "tac", "fold", "fmt", "paste", "join", "od", "hexdump", "strings", "xxd", "md5",
     "md5sum", "shasum", "sha1sum", "sha256sum", "sha512sum", "cksum", "type", "groups", "getconf",
     "nproc", "arch", "sw_vers", "hostname", "uptime", "ps", "pgrep", "lsof", "lscpu", "lsblk",
+    "sleep",
 ];
-
-fn has_output_redirect_side_effect(seg: &Segment) -> bool {
-    for r in &seg.redirects {
-        if r.is_fd_dup() {
-            continue;
-        }
-        if r.is_output() {
-            // 仅允许丢弃到 /dev/null
-            if r.target != "/dev/null" {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 fn args_reference_sensitive(argv: &[String]) -> bool {
     argv.iter()
@@ -2986,20 +4369,38 @@ pub fn segment_allow(
     if seg.wrappers.iter().any(|w| w == "sudo" || w == "doas") {
         return None;
     }
-    if has_output_redirect_side_effect(seg) {
-        return None;
-    }
     // 输入重定向指向敏感文件也不放行
     for r in &seg.redirects {
-        if r.is_input() || r.op.ends_with('<') && r.op != "<<" && r.op != "<<<" {
+        if r.is_input() || (r.op.ends_with('<') && r.op != "<<" && r.op != "<<<") {
             if is_sensitive_path(&r.target).is_some() {
                 return None;
+            }
+        }
+    }
+    // 输出重定向：指向敏感路径/系统关键目录/设备时不自动放行；安全路径允许（本地写入）
+    let mut has_real_output_redirect = false;
+    for r in &seg.redirects {
+        if r.is_fd_dup() {
+            continue;
+        }
+        if r.is_output() {
+            if is_protected_write_target(&r.target).is_some() {
+                return None;
+            }
+            if !is_safe_dev(&r.target) {
+                has_real_output_redirect = true;
             }
         }
     }
     let argv = &seg.argv;
     if argv.is_empty() {
         if !seg.redirects.is_empty() {
+            if has_real_output_redirect && enabled(disabled, "allow.local_write") {
+                return Some((
+                    "allow.local_write".to_string(),
+                    "重定向写入/创建非敏感路径".to_string(),
+                ));
+            }
             return None;
         }
         if !seg.env_assignments.is_empty() && enabled(disabled, "allow.assignment") {
@@ -3011,23 +4412,9 @@ pub fn segment_allow(
         return None;
     }
 
-    // 可执行路径限制：相对路径或非标准 bin 目录不放行
-    let cmd = &argv[0];
-    if cmd.contains('/') {
-        let path = Path::new(cmd);
-        if !path.is_absolute() {
-            return None;
-        }
-        let allowed_dirs = ["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin", "/opt/homebrew/bin"];
-        let parent = path.parent().and_then(|p| p.to_str()).unwrap_or("");
-        if !allowed_dirs.contains(&parent) {
-            return None;
-        }
-    }
-    let base = command_basename(cmd);
-
-    if base == "orca" {
-        if enabled(disabled, "allow.orca") && orca_allowed(argv) {
+    // orca CLI（含 "${ORCA_CLI_COMMAND:-orca}" 形式）
+    if orca_allowed(argv) {
+        if enabled(disabled, "allow.orca") {
             return Some((
                 "allow.orca".to_string(),
                 "orca CLI 命令放行".to_string(),
@@ -3036,6 +4423,37 @@ pub fn segment_allow(
         return None;
     }
 
+    // 可执行路径限制：仅允许标准 bin 目录及系统应用目录
+    let cmd = &argv[0];
+    if cmd.contains('/') {
+        let expanded = expand_home(cmd);
+        let path = Path::new(&expanded);
+        if !path.is_absolute() {
+            return None;
+        }
+        let allowed_dirs = [
+            "/bin",
+            "/usr/bin",
+            "/usr/local/bin",
+            "/sbin",
+            "/usr/sbin",
+            "/opt/homebrew/bin",
+        ];
+        let parent = path.parent().and_then(|p| p.to_str()).unwrap_or("");
+        let ok = allowed_dirs.contains(&parent)
+            || expanded.starts_with("/usr/libexec/")
+            || expanded.starts_with("/System/Library/")
+            || expanded.starts_with("/Applications/")
+            || expanded.starts_with("/System/Applications/")
+            || (std::env::var("HOME")
+                .map(|h| expanded.starts_with(&format!("{}/Applications/", h.trim_end_matches('/'))))
+                .unwrap_or(false));
+        if !ok {
+            return None;
+        }
+    }
+    let base = command_basename(cmd);
+
     if base == "cd" || base == "pushd" || base == "popd" {
         if base == "cd" && enabled(disabled, "allow.cd") {
             return Some(("allow.cd".to_string(), "切换目录，无副作用".to_string()));
@@ -3043,43 +4461,115 @@ pub fn segment_allow(
         return None;
     }
 
-    if enabled(disabled, "allow.git_readonly") {
-        if let Some(rule) = git_readonly(argv) {
+    if base == "git" {
+        if enabled(disabled, "allow.git_readonly") {
+            if let Some(rule) = git_readonly(argv) {
+                return Some((
+                    rule.to_string(),
+                    "git 只读子命令，无副作用".to_string(),
+                ));
+            }
+        }
+        if enabled(disabled, "allow.git_local_write") && git_local_write(argv) {
             return Some((
-                rule.to_string(),
-                "git 只读子命令，无副作用".to_string(),
+                "allow.git_local_write".to_string(),
+                "git add/commit 本地写入，无远端副作用".to_string(),
             ));
         }
-    }
-
-    if enabled(disabled, "allow.git_local_write") && git_local_write(argv) {
-        return Some((
-            "allow.git_local_write".to_string(),
-            "git add/commit 本地写入，无远端副作用".to_string(),
-        ));
-    }
-
-    if base == "cargo" {
-        if enabled(disabled, "allow.cargo") && cargo_readonly(argv) {
-            return Some(("allow.cargo".to_string(), "cargo 只读/构建测试子命令".to_string()));
+        if enabled(disabled, "allow.git_any") && git_any_allowed(argv) {
+            return Some((
+                "allow.git_any".to_string(),
+                "git 常用操作放行（强制推送 main/master 仍由 deny 拦截）".to_string(),
+            ));
         }
         return None;
     }
+
+    if base == "gh" {
+        if enabled(disabled, "allow.gh") && gh_allowed(argv) {
+            return Some(("allow.gh".to_string(), "gh CLI 命令放行".to_string()));
+        }
+        return None;
+    }
+
+    if base == "ssh" {
+        let ssh_enabled =
+            enabled(disabled, "allow.ssh_any") && enabled(disabled, "allow.ssh_readonly");
+        if ssh_enabled {
+            match ssh_remote_eval(seg, cwd, policy, depth) {
+                SshEval::Deny(_, _) => return None,
+                SshEval::Allow(remote_rule) => {
+                    return Some((
+                        "allow.ssh_any".to_string(),
+                        format!("ssh 命令放行（远端规则: {}）", remote_rule),
+                    ));
+                }
+                SshEval::Undecided => {
+                    return Some((
+                        "allow.ssh_any".to_string(),
+                        "ssh 命令放行（远端未决按放行处理）".to_string(),
+                    ));
+                }
+            }
+        }
+        return None;
+    }
+
+    if base == "cargo" {
+        if enabled(disabled, "allow.build_deploy") && build_deploy_allowed(argv) {
+            return Some((
+                "allow.build_deploy".to_string(),
+                "cargo 构建/测试/运行子命令".to_string(),
+            ));
+        }
+        if enabled(disabled, "allow.cargo") && cargo_readonly(argv) {
+            return Some((
+                "allow.cargo".to_string(),
+                "cargo 只读/构建测试子命令".to_string(),
+            ));
+        }
+        if enabled(disabled, "allow.package_manager") && package_manager_allowed(argv, cwd) {
+            return Some((
+                "allow.package_manager".to_string(),
+                "cargo install 安装依赖".to_string(),
+            ));
+        }
+        return None;
+    }
+
     if base == "sed" {
         if enabled(disabled, "allow.sed_readonly") && sed_readonly(argv) {
-            return Some(("allow.sed_readonly".to_string(), "sed 只读/替换输出（无 -i/写文件命令）".to_string()));
+            return Some((
+                "allow.sed_readonly".to_string(),
+                "sed 只读/替换输出（无 -i/写文件命令）".to_string(),
+            ));
+        }
+        if enabled(disabled, "allow.local_write") && sed_inplace_write_safe(argv, cwd) {
+            return Some((
+                "allow.local_write".to_string(),
+                "sed -i 原地编辑非敏感文件".to_string(),
+            ));
         }
         return None;
     }
     if base == "awk" {
         if enabled(disabled, "allow.awk_readonly") && awk_readonly(argv) {
-            return Some(("allow.awk_readonly".to_string(), "awk 程序不含 system/getline/管道/重定向等".to_string()));
+            return Some((
+                "allow.awk_readonly".to_string(),
+                "awk 程序不含 system/getline/管道/重定向等".to_string(),
+            ));
         }
         return None;
     }
     if base == "brew" {
         if enabled(disabled, "allow.brew_readonly") && brew_readonly(argv) {
             return Some(("allow.brew_readonly".to_string(), "brew 只读查询子命令".to_string()));
+        }
+        if enabled(disabled, "allow.package_manager") && package_manager_allowed(argv, cwd) {
+            return Some((
+                "allow.package_manager".to_string(),
+                "brew 安装/卸载/更新等包管理操作".to_string(),
+            ));
         }
         return None;
     }
@@ -3098,17 +4588,50 @@ pub fn segment_allow(
         }
         return None;
     }
-    if base == "dpkg" || base == "apt-cache" {
-        let ok = if base == "dpkg" {
-            dpkg_readonly(argv)
-        } else {
-            apt_cache_readonly(argv)
-        };
-        if enabled(disabled, "allow.dpkg_readonly") && ok {
+    if base == "dpkg" {
+        if enabled(disabled, "allow.dpkg_readonly") && dpkg_readonly(argv) {
             return Some((
                 "allow.dpkg_readonly".to_string(),
-                format!("{} 只读查询子命令", base),
+                "dpkg 只读查询子命令".to_string(),
             ));
+        }
+        if enabled(disabled, "allow.package_manager") && package_manager_allowed(argv, cwd) {
+            return Some((
+                "allow.package_manager".to_string(),
+                "dpkg 安装/卸载/清除软件包".to_string(),
+            ));
+        }
+        return None;
+    }
+    if base == "apt-cache" {
+        if enabled(disabled, "allow.dpkg_readonly") && apt_cache_readonly(argv) {
+            return Some((
+                "allow.dpkg_readonly".to_string(),
+                "apt-cache 只读查询子命令".to_string(),
+            ));
+        }
+        return None;
+    }
+    if matches!(base, "apt" | "apt-get" | "pip" | "pip3" | "npm" | "gem" | "hdiutil" | "ditto" | "PlistBuddy" | "codesign") {
+        if enabled(disabled, "allow.package_manager") && package_manager_allowed(argv, cwd) {
+            return Some((
+                "allow.package_manager".to_string(),
+                format!("{} 包管理/安装相关操作", base),
+            ));
+        }
+    }
+    if base == "npm" {
+        if enabled(disabled, "allow.build_deploy") && build_deploy_allowed(argv) {
+            return Some((
+                "allow.build_deploy".to_string(),
+                "npm run/test/build 等脚本命令".to_string(),
+            ));
+        }
+        return None;
+    }
+    if matches!(base, "make" | "gmake" | "claude") {
+        if enabled(disabled, "allow.build_deploy") && build_deploy_allowed(argv) {
+            return Some(("allow.build_deploy".to_string(), "构建/部署命令".to_string()));
         }
         return None;
     }
@@ -3119,6 +4642,12 @@ pub fn segment_allow(
                 "niri 只读查询/配置校验（不含 msg action）".to_string(),
             ));
         }
+        if enabled(disabled, "allow.window_capture") && window_capture_allowed(argv) {
+            return Some((
+                "allow.window_capture".to_string(),
+                "niri 窗口管理命令放行".to_string(),
+            ));
+        }
         return None;
     }
     if base == "wayvncctl" {
@@ -3126,6 +4655,12 @@ pub fn segment_allow(
             return Some((
                 "allow.wayvncctl_readonly".to_string(),
                 "wayvncctl 只读查询子命令".to_string(),
+            ));
+        }
+        if enabled(disabled, "allow.window_capture") && window_capture_allowed(argv) {
+            return Some((
+                "allow.window_capture".to_string(),
+                "wayvncctl VNC 窗口控制命令".to_string(),
             ));
         }
         return None;
@@ -3140,6 +4675,30 @@ pub fn segment_allow(
             return Some((
                 "allow.x_readonly".to_string(),
                 format!("{} 只读查询", base),
+            ));
+        }
+        if base == "xdotool"
+            && enabled(disabled, "allow.window_capture")
+            && window_capture_allowed(argv)
+        {
+            return Some((
+                "allow.window_capture".to_string(),
+                "xdotool 窗口/输入操作".to_string(),
+            ));
+        }
+        return None;
+    }
+    if matches!(
+        base,
+        "screencapture" | "sips" | "open" | "osascript" | "xwininfo" | "wmctrl"
+    ) {
+        if base == "sips" && enabled(disabled, "allow.sips_readonly") && sips_readonly(argv) {
+            return Some(("allow.sips_readonly".to_string(), "sips -g 只读查询".to_string()));
+        }
+        if enabled(disabled, "allow.window_capture") && window_capture_allowed(argv) {
+            return Some((
+                "allow.window_capture".to_string(),
+                format!("{} 截屏/图片/窗口操作", base),
             ));
         }
         return None;
@@ -3171,38 +4730,42 @@ pub fn segment_allow(
         }
         return None;
     }
-    if base == "ssh" {
-        if enabled(disabled, "allow.ssh_readonly") {
-            if let SshEval::Allow(remote_rule) = ssh_remote_eval(seg, cwd, policy, depth) {
-                return Some((
-                    "allow.ssh_readonly".to_string(),
-                    format!("ssh 远端只读命令放行（远端规则: {}）", remote_rule),
-                ));
-            }
-        }
-        return None;
-    }
     if base == "rm" {
         if enabled(disabled, "allow.rm_tmp") && rm_tmp_allowed(argv) {
-            return Some(("allow.rm_tmp".to_string(), "rm 仅清理 /tmp 等临时目录下的明确路径".to_string()));
+            return Some((
+                "allow.rm_tmp".to_string(),
+                "rm 仅清理 /tmp 等临时目录下的明确路径".to_string(),
+            ));
+        }
+        if enabled(disabled, "allow.rm_safe") && rm_safe_allowed(argv, cwd) {
+            return Some((
+                "allow.rm_safe".to_string(),
+                "rm 清理/删除非危险、非敏感路径".to_string(),
+            ));
         }
         return None;
     }
     if base == "mkdir" {
-        if enabled(disabled, "allow.mkdir") && mkdir_allowed(argv) {
-            return Some(("allow.mkdir".to_string(), "mkdir 目标为相对路径或安全临时/项目目录".to_string()));
+        if enabled(disabled, "allow.mkdir") && mkdir_allowed(argv, cwd) {
+            return Some((
+                "allow.mkdir".to_string(),
+                "mkdir 目标为安全路径".to_string(),
+            ));
         }
         return None;
     }
     if base == "sqlite3" {
         if enabled(disabled, "allow.sqlite3_readonly") && sqlite3_readonly(argv) {
-            return Some(("allow.sqlite3_readonly".to_string(), "sqlite3 只读 select/PRAGMA 查询".to_string()));
+            return Some((
+                "allow.sqlite3_readonly".to_string(),
+                "sqlite3 只读 select/PRAGMA 查询".to_string(),
+            ));
         }
-        return None;
-    }
-    if base == "sips" {
-        if enabled(disabled, "allow.sips_readonly") && sips_readonly(argv) {
-            return Some(("allow.sips_readonly".to_string(), "sips -g 只读查询".to_string()));
+        if enabled(disabled, "allow.sqlite3_backup") && sqlite3_backup_allowed(argv, cwd) {
+            return Some((
+                "allow.sqlite3_backup".to_string(),
+                "sqlite3 .backup/.dump/.schema 导出备份".to_string(),
+            ));
         }
         return None;
     }
@@ -3212,9 +4775,57 @@ pub fn segment_allow(
         }
         return None;
     }
+    if enabled(disabled, "allow.local_write") {
+        if matches!(base, "cp" | "mv" | "install" | "ln") && cp_mv_write_safe(argv, cwd) {
+            return Some((
+                "allow.local_write".to_string(),
+                format!("{} 写入/移动非敏感、非系统关键路径", base),
+            ));
+        }
+        if matches!(base, "touch" | "truncate") && touch_truncate_write_safe(argv, cwd) {
+            return Some((
+                "allow.local_write".to_string(),
+                format!("{} 创建/修改非敏感路径", base),
+            ));
+        }
+        if base == "tee" && tee_write_safe(argv, cwd) {
+            return Some((
+                "allow.local_write".to_string(),
+                "tee 写入非敏感路径".to_string(),
+            ));
+        }
+        if matches!(base, "chmod" | "chown" | "chgrp") && chmod_chown_safe(argv, cwd) {
+            return Some((
+                "allow.local_write".to_string(),
+                format!("{} 修改非敏感、非系统关键路径权限", base),
+            ));
+        }
+        if matches!(base, "rmdir" | "unlink") {
+            let targets = positionals_of(argv, &[]);
+            if !targets.is_empty()
+                && targets.iter().all(|t| write_target_safe(t, cwd))
+            {
+                return Some((
+                    "allow.local_write".to_string(),
+                    format!("{} 删除非敏感路径", base),
+                ));
+            }
+        }
+    }
+    if enabled(disabled, "allow.network_download") && network_download_allowed(argv, cwd) {
+        return Some((
+            "allow.network_download".to_string(),
+            format!("{} 网络下载/同步/抓包/诊断命令", base),
+        ));
+    }
+    if enabled(disabled, "allow.process_control") && process_control_allowed(argv, seg) {
+        return Some((
+            "allow.process_control".to_string(),
+            format!("{} 进程/本地 GUI 控制放行", base),
+        ));
+    }
 
     if base == "command" {
-        // command -v/-V 查询
         if argv.len() >= 2 && (argv[1] == "-v" || argv[1] == "-V") {
             return Some(("allow.readonly".to_string(), "查询命令路径，无副作用".to_string()));
         }
@@ -3234,8 +4845,17 @@ pub fn segment_allow(
     if base == "echo" || base == "printf" {
         if enabled(disabled, "allow.echo") {
             // 避免把密钥变量/令牌打印到输出
-            if argv[1..].iter().any(|a| secret_env_var_re().is_match(a) || token_literal_re().is_match(a)) {
+            if argv[1..]
+                .iter()
+                .any(|a| secret_env_var_re().is_match(a) || token_literal_re().is_match(a))
+            {
                 return None;
+            }
+            if has_real_output_redirect && enabled(disabled, "allow.local_write") {
+                return Some((
+                    "allow.local_write".to_string(),
+                    "echo/printf 输出重定向到非敏感路径".to_string(),
+                ));
             }
             return Some((
                 "allow.echo".to_string(),
@@ -3246,6 +4866,12 @@ pub fn segment_allow(
     }
 
     if matches!(base, "true" | "false" | ":" | "test" | "[") {
+        if has_real_output_redirect && enabled(disabled, "allow.local_write") {
+            return Some((
+                "allow.local_write".to_string(),
+                "内建命令输出重定向到非敏感路径".to_string(),
+            ));
+        }
         return Some(("allow.readonly".to_string(), "无副作用 shell 内建/只读命令".to_string()));
     }
 
@@ -3266,14 +4892,22 @@ pub fn segment_allow(
         }
         "rg" | "grep" | "egrep" | "fgrep" => {
             for a in &argv[1..] {
-                if a == "--pre" || a.starts_with("--pre=") || a == "--pre-glob" || a.starts_with("--pre-glob=") {
+                if a == "--pre"
+                    || a.starts_with("--pre=")
+                    || a == "--pre-glob"
+                    || a.starts_with("--pre-glob=")
+                {
                     return None;
                 }
             }
         }
         "sort" => {
             for a in &argv[1..] {
-                if a == "-o" || a.starts_with("--output") || a == "--compress-program" || a.starts_with("--compress-program=") {
+                if a == "-o"
+                    || a.starts_with("--output")
+                    || a == "--compress-program"
+                    || a.starts_with("--compress-program=")
+                {
                     return None;
                 }
                 if a.starts_with("-o") && a.len() > 2 {
@@ -3283,7 +4917,7 @@ pub fn segment_allow(
         }
         "date" => {
             for a in &argv[1..] {
-                if a == "-s" || a.starts_with("--set") || a.starts_with("-s") && a.len() > 2 {
+                if a == "-s" || a.starts_with("--set") || (a.starts_with("-s") && a.len() > 2) {
                     return None;
                 }
             }
@@ -3297,12 +4931,19 @@ pub fn segment_allow(
         }
         "tree" => {
             for a in &argv[1..] {
-                if a == "-o" || a.starts_with("-o") && a.len() > 2 {
+                if a == "-o" || (a.starts_with("-o") && a.len() > 2) {
                     return None;
                 }
             }
         }
         _ => {}
+    }
+
+    if has_real_output_redirect && enabled(disabled, "allow.local_write") {
+        return Some((
+            "allow.local_write".to_string(),
+            format!("{} 输出重定向写入非敏感路径", base),
+        ));
     }
 
     if enabled(disabled, "allow.readonly") {

@@ -3,7 +3,7 @@
 use crate::audit::{self, AuditEntry};
 use crate::decision::{Decision, HookOutput, Source};
 use crate::rules::{self, Policy};
-use crate::{evaluate, parse_hook_event};
+use crate::{evaluate_with_owner_messages, parse_hook_event, read_owner_messages};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -59,8 +59,9 @@ fn print_help() {
     println!();
     println!("用法:");
     println!("  cmd-guard [hook]                 从 stdin 读 PreToolUse JSON，stdout 输出单行 hookSpecificOutput JSON");
-    println!("  cmd-guard test <命令> [--cwd P] [--json] [--llm]");
-    println!("                                   离线测试命令判定（默认不调用模型；--llm 才走模型复核）");
+    println!("  cmd-guard test <命令> [--cwd P] [--json] [--llm] [--transcript P] [--owner-message TEXT]");
+    println!("                                   离线测试命令判定（默认不调用模型；--llm 才走模型复核；");
+    println!("                                   --transcript/--owner-message 提供主人最近消息上下文）");
     println!("  cmd-guard lint [--json]          检查 policy.toml（allow/deny 冲突、正则合法性等）");
     println!("  cmd-guard stats [--days N] [--dir D] [--json]");
     println!("  cmd-guard last [N] [--dir D] [--json]");
@@ -146,8 +147,20 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
         return 0;
     };
 
-    // 5) 判定
-    let verdict = evaluate(command, &event.cwd, &policy, None, true);
+    // 5) 判定（若事件带 transcript_path，读取主人最近消息供模型判断是否被明确要求）
+    let owner_messages = event
+        .transcript_path
+        .as_deref()
+        .map(read_owner_messages)
+        .unwrap_or_default();
+    let verdict = evaluate_with_owner_messages(
+        command,
+        &event.cwd,
+        &policy,
+        None,
+        true,
+        &owner_messages,
+    );
 
     // 6) 审计（写失败只 stderr）
     let entry = AuditEntry::new(
@@ -205,6 +218,8 @@ fn run_test(args: &[String], policy_arg: Option<&Path>) -> i32 {
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut json = false;
     let mut use_llm = false;
+    let mut transcript: Option<PathBuf> = None;
+    let mut owner_messages: Vec<String> = Vec::new();
     let mut cmd_parts: Vec<String> = Vec::new();
     let mut i = 0;
     let mut literal = false;
@@ -223,8 +238,22 @@ fn run_test(args: &[String], policy_arg: Option<&Path>) -> i32 {
             json = true;
         } else if !literal && a == "--llm" {
             use_llm = true;
+        } else if !literal && a == "--transcript" {
+            if i + 1 >= args.len() {
+                eprintln!("--transcript 需要路径");
+                return 2;
+            }
+            transcript = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        } else if !literal && a == "--owner-message" {
+            if i + 1 >= args.len() {
+                eprintln!("--owner-message 需要文本");
+                return 2;
+            }
+            owner_messages.push(args[i + 1].clone());
+            i += 1;
         } else if !literal && (a == "--help" || a == "-h") {
-            println!("用法: cmd-guard test '<命令>' [--cwd path] [--json] [--llm]");
+            println!("用法: cmd-guard test '<命令>' [--cwd path] [--json] [--llm] [--transcript path] [--owner-message text]");
             return 0;
         } else {
             cmd_parts.push(a.clone());
@@ -232,7 +261,7 @@ fn run_test(args: &[String], policy_arg: Option<&Path>) -> i32 {
         i += 1;
     }
     if cmd_parts.is_empty() {
-        eprintln!("用法: cmd-guard test '<命令>' [--cwd path] [--json] [--llm]");
+        eprintln!("用法: cmd-guard test '<命令>' [--cwd path] [--json] [--llm] [--transcript path] [--owner-message text]");
         return 2;
     }
     let command = cmd_parts.join(" ");
@@ -245,7 +274,11 @@ fn run_test(args: &[String], policy_arg: Option<&Path>) -> i32 {
         }
     };
 
-    let verdict = evaluate(&command, &cwd, &policy, None, use_llm);
+    if let Some(tp) = &transcript {
+        owner_messages.extend(read_owner_messages(tp));
+    }
+    let verdict =
+        evaluate_with_owner_messages(&command, &cwd, &policy, None, use_llm, &owner_messages);
     if json {
         match serde_json::to_string_pretty(&verdict) {
             Ok(s) => println!("{}", s),

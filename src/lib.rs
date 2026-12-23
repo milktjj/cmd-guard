@@ -54,6 +54,19 @@ pub fn evaluate(
     reviewer: Option<&dyn Reviewer>,
     allow_llm: bool,
 ) -> Verdict {
+    evaluate_with_owner_messages(command, cwd, policy, reviewer, allow_llm, &[])
+}
+
+/// 与 `evaluate` 相同，但把主人最近消息（来自 transcript / 显式参数）传给模型复核，
+/// 用于判断命令是否是主人明确要求的操作。
+pub fn evaluate_with_owner_messages(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    reviewer: Option<&dyn Reviewer>,
+    allow_llm: bool,
+    owner_messages: &[String],
+) -> Verdict {
     let start = Instant::now();
     let parsed = lexer::parse(command);
 
@@ -125,6 +138,7 @@ pub fn evaluate(
         let req = ReviewRequest {
             command: command.to_string(),
             cwd: cwd.display().to_string(),
+            owner_messages: owner_messages.to_vec(),
         };
         match effective {
             Some(r) => match r.review(&req) {
@@ -203,6 +217,7 @@ pub struct HookEvent {
     pub hook_event_name: Option<String>,
     pub permission_mode: Option<String>,
     pub tool_use_id: Option<String>,
+    pub transcript_path: Option<PathBuf>,
 }
 
 /// 解析 Claude Code PreToolUse 事件 JSON；未知字段忽略。
@@ -238,5 +253,121 @@ pub fn parse_hook_event(input: &str) -> Result<HookEvent, String> {
         hook_event_name: get_str("hook_event_name"),
         permission_mode: get_str("permission_mode"),
         tool_use_id: get_str("tool_use_id"),
+        transcript_path: get_str("transcript_path")
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from),
     })
+}
+
+
+// ---------------------------------------------------------------------------
+// Transcript 主人消息提取
+// ---------------------------------------------------------------------------
+
+const MAX_OWNER_MESSAGES: usize = 5;
+const MAX_OWNER_MESSAGE_CHARS: usize = 500;
+
+/// 从 Claude Code transcript（JSONL）读取最近最多 5 条真实用户消息。
+/// 解析失败/文件不存在时返回空列表（不影响正常审核流程）。
+pub fn read_owner_messages(path: &Path) -> Vec<String> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let reader = std::io::BufReader::new(file);
+    let mut msgs: Vec<String> = Vec::new();
+    use std::io::BufRead;
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(text) = owner_message_from_entry(&v) {
+            msgs.push(text);
+            if msgs.len() > MAX_OWNER_MESSAGES {
+                let drop_n = msgs.len() - MAX_OWNER_MESSAGES;
+                msgs.drain(0..drop_n);
+            }
+        }
+    }
+    msgs
+}
+
+fn owner_message_from_entry(v: &serde_json::Value) -> Option<String> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("user") {
+        return None;
+    }
+    let message = v.get("message")?;
+    if message.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+    }
+    let content = message.get("content")?;
+    let raw = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => {
+            let mut parts: Vec<String> = Vec::new();
+            for b in blocks {
+                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            parts.join("\n")
+        }
+        _ => return None,
+    };
+    clean_owner_message(&raw)
+}
+
+fn clean_owner_message(raw: &str) -> Option<String> {
+    let mut text = strip_system_reminders(raw);
+    text = text.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let filters = [
+        "[Orca:",
+        "[Your ",
+        "──── From:",
+        "This session is being continued",
+    ];
+    if filters.iter().any(|p| text.starts_with(p)) {
+        return None;
+    }
+    if text.contains("STRUCTWORKER") || text.contains("Worker is waiting for permission") {
+        return None;
+    }
+    let mut out: String = text.chars().take(MAX_OWNER_MESSAGE_CHARS).collect();
+    if text.chars().count() > MAX_OWNER_MESSAGE_CHARS {
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn strip_system_reminders(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let Some(start) = rest.find("<system-reminder>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<system-reminder>".len()..];
+        match after.find("</system-reminder>") {
+            Some(end) => {
+                rest = &after[end + "</system-reminder>".len()..];
+            }
+            None => break,
+        }
+    }
+    out
 }

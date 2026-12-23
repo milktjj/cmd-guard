@@ -19,6 +19,11 @@ llm_review = true
 # tool_name != "Bash" 时不输出任何 decision，让 Claude Code 正常权限流程接管。
 bash_only = true
 
+# 当前工作目录位于 git 项目内（向上查找 .git 目录/文件）时，非 deny 操作默认放行
+# （规则 id allow.git_project，命中后不再调用小模型；parse_failed 仍 fail-safe 为 ask/deny）。
+# 设为 false 可恢复「仅白名单规则放行」。可单独在 [allow].disabled 中禁用 allow.git_project。
+allow_in_git_project = true
+
 [deny]
 # 额外自定义 deny 规则（正则，作用于整条命令和每个拆分段）。
 # 示例：
