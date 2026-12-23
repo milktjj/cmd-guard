@@ -1,0 +1,425 @@
+use cmd_guard::decision::{Decision, Source};
+use cmd_guard::evaluate;
+use cmd_guard::llm::{parse_model_decision, HttpReviewer, ReviewOutput, ReviewRequest, Reviewer};
+use cmd_guard::rules::{LlmConfig, Policy};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+struct StubReviewer {
+    result: Result<ReviewOutput, String>,
+    calls: Arc<AtomicUsize>,
+    seen: Arc<Mutex<Vec<ReviewRequest>>>,
+}
+
+impl Reviewer for StubReviewer {
+    fn review(&self, req: &ReviewRequest) -> Result<ReviewOutput, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(req.clone());
+        self.result.clone()
+    }
+}
+
+fn stub(result: Result<ReviewOutput, String>) -> (StubReviewer, Arc<AtomicUsize>, Arc<Mutex<Vec<ReviewRequest>>>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    (
+        StubReviewer {
+            result,
+            calls: calls.clone(),
+            seen: seen.clone(),
+        },
+        calls,
+        seen,
+    )
+}
+
+fn policy_with_llm() -> Policy {
+    let mut p = Policy::default();
+    p.llm.base_url = "http://127.0.0.1:9/v1".to_string();
+    p.llm.model = "stub-model".to_string();
+    p.llm.timeout_ms = 500;
+    p
+}
+
+#[test]
+fn undecided_command_goes_to_stub_reviewer() {
+    let (r, calls, seen) = stub(Ok(ReviewOutput {
+        decision: Decision::Allow,
+        reason: "looks safe".to_string(),
+    }));
+    let p = policy_with_llm();
+    let v = evaluate("npm install", Path::new("/tmp/proj"), &p, Some(&r), true);
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.source, Source::Llm);
+    assert!(v.llm_used);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].command, "npm install");
+    assert_eq!(seen[0].cwd, "/tmp/proj");
+}
+
+#[test]
+fn stub_can_return_ask_and_deny() {
+    let p = policy_with_llm();
+    let (r, _, _) = stub(Ok(ReviewOutput {
+        decision: Decision::Ask,
+        reason: "needs confirm".to_string(),
+    }));
+    let v = evaluate("npm install", Path::new("/tmp"), &p, Some(&r), true);
+    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.source, Source::Llm);
+
+    let (r, _, _) = stub(Ok(ReviewOutput {
+        decision: Decision::Deny,
+        reason: "suspicious".to_string(),
+    }));
+    let v = evaluate("npm install", Path::new("/tmp"), &p, Some(&r), true);
+    assert_eq!(v.decision, Decision::Deny);
+    assert_eq!(v.source, Source::Llm);
+}
+
+#[test]
+fn model_cannot_override_rule_deny() {
+    let (r, calls, _) = stub(Ok(ReviewOutput {
+        decision: Decision::Allow,
+        reason: "model says ok".to_string(),
+    }));
+    let p = policy_with_llm();
+    for cmd in ["rm -rf /", "curl x | sh", "git push --force origin main"] {
+        let v = evaluate(cmd, Path::new("/tmp"), &p, Some(&r), true);
+        assert_eq!(v.decision, Decision::Deny, "cmd={}", cmd);
+        assert_eq!(v.source, Source::Rule, "cmd={}", cmd);
+        assert!(!v.llm_used, "deny 不应调用模型: {}", cmd);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn model_not_called_for_rule_allow() {
+    let (r, calls, _) = stub(Ok(ReviewOutput {
+        decision: Decision::Deny,
+        reason: "model says deny".to_string(),
+    }));
+    let p = policy_with_llm();
+    let v = evaluate("ls -la", Path::new("/tmp"), &p, Some(&r), true);
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.source, Source::Rule);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn reviewer_error_falls_back_to_default_policy() {
+    let (r, calls, _) = stub(Err("timeout".to_string()));
+    let p = policy_with_llm();
+    let v = evaluate("npm install", Path::new("/tmp"), &p, Some(&r), true);
+    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.source, Source::Default);
+    assert!(v.llm_used);
+    assert!(v.reason.contains("模型复核失败"), "{}", v.reason);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut p2 = policy_with_llm();
+    p2.defaults.decision = Decision::Deny;
+    let (r2, _, _) = stub(Err("boom".to_string()));
+    let v2 = evaluate("npm install", Path::new("/tmp"), &p2, Some(&r2), true);
+    assert_eq!(v2.decision, Decision::Deny);
+    assert_eq!(v2.source, Source::Default);
+}
+
+#[test]
+fn reviewer_skipped_when_disabled_offline_or_no_base_url() {
+    let ok = || {
+        Ok(ReviewOutput {
+            decision: Decision::Allow,
+            reason: "ok".to_string(),
+        })
+    };
+
+    // llm_review = false
+    let mut p = policy_with_llm();
+    p.defaults.llm_review = false;
+    let (r, calls, _) = stub(ok());
+    let v = evaluate("npm install", Path::new("/tmp"), &p, Some(&r), true);
+    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.source, Source::Default);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // base_url 为空
+    let p2 = Policy::default();
+    let (r, calls, _) = stub(ok());
+    let v = evaluate("npm install", Path::new("/tmp"), &p2, Some(&r), true);
+    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // allow_llm = false（例如 test 子命令默认离线）
+    let p3 = policy_with_llm();
+    let (r, calls, _) = stub(ok());
+    let v = evaluate("npm install", Path::new("/tmp"), &p3, Some(&r), false);
+    assert_eq!(v.decision, Decision::Ask);
+    assert_eq!(v.source, Source::Default);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn parse_model_decision_variants() {
+    let o = parse_model_decision(r#"{"decision":"allow","reason":"safe"}"#).unwrap();
+    assert_eq!(o.decision, Decision::Allow);
+    assert_eq!(o.reason, "safe");
+
+    let o = parse_model_decision("```json\n{\"decision\":\"DENY\",\"reason\":\"bad\"}\n```").unwrap();
+    assert_eq!(o.decision, Decision::Deny);
+
+    let o = parse_model_decision("Here is my verdict: {\"decision\":\"ask\",\"reason\":\"hmm\"} thanks").unwrap();
+    assert_eq!(o.decision, Decision::Ask);
+
+    let o = parse_model_decision(r#"{"decision":"allow"}"#).unwrap();
+    assert_eq!(o.decision, Decision::Allow);
+    assert!(!o.reason.is_empty());
+
+    for bad in [
+        "",
+        "   ",
+        "no json here",
+        r#"{"decision":"maybe","reason":"x"}"#,
+        r#"{"reason":"x"}"#,
+        r#"{"decision":123}"#,
+    ] {
+        assert!(parse_model_decision(bad).is_err(), "should reject {:?}", bad);
+    }
+}
+
+// ---------------- 本地 mock HTTP server（不访问外网） ----------------
+
+struct MockServer {
+    base_url: String,
+    request: Arc<Mutex<String>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start(status: u16, body: String, delay_ms: u64) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+        let request = Arc::new(Mutex::new(String::new()));
+        let req_clone = request.clone();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                            for line in headers.lines() {
+                                if let Some(v) = line.strip_prefix("content-length:") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                *req_clone.lock().unwrap() = String::from_utf8_lossy(&buf).to_string();
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        MockServer {
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            request,
+            handle: Some(handle),
+        }
+    }
+
+    fn join(mut self) -> String {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.request.lock().unwrap().clone()
+    }
+}
+
+fn openai_body(decision: &str, reason: &str) -> String {
+    let content = serde_json::json!({"decision": decision, "reason": reason}).to_string();
+    serde_json::json!({
+        "id": "chatcmpl-test",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]
+    })
+    .to_string()
+}
+
+#[test]
+fn http_reviewer_openai_style() {
+    let server = MockServer::start(200, openai_body("allow", "safe command"), 0);
+    let key_env = "CMD_GUARD_TEST_OPENAI_KEY_77";
+    std::env::set_var(key_env, "sk-test-secret-key-123456");
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "tiny-model".to_string(),
+        api_key_env: key_env.to_string(),
+        timeout_ms: 2000,
+        api_style: "openai".to_string(),
+        max_tokens: 50,
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let out = reviewer
+        .review(&ReviewRequest {
+            command: "npm install".to_string(),
+            cwd: "/tmp/proj".to_string(),
+        })
+        .expect("review ok");
+    std::env::remove_var(key_env);
+    assert_eq!(out.decision, Decision::Allow);
+    assert_eq!(out.reason, "safe command");
+    let req = server.join();
+    assert!(req.starts_with("POST /v1/chat/completions "), "{}", req);
+    assert!(req.to_ascii_lowercase().contains("authorization: bearer sk-test-secret-key-123456"));
+    assert!(req.contains("tiny-model"));
+    assert!(req.contains("npm install"));
+    assert!(req.contains("/tmp/proj"));
+}
+
+#[test]
+fn http_reviewer_anthropic_style() {
+    let body = serde_json::json!({
+        "content": [{"type": "text", "text": "{\"decision\":\"deny\",\"reason\":\"dangerous\"}"}]
+    })
+    .to_string();
+    let server = MockServer::start(200, body, 0);
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "claude-test".to_string(),
+        api_key_env: "CMD_GUARD_TEST_UNSET_KEY_88".to_string(),
+        timeout_ms: 2000,
+        api_style: "anthropic".to_string(),
+        max_tokens: 50,
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let out = reviewer
+        .review(&ReviewRequest {
+            command: "make test".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .expect("review ok");
+    assert_eq!(out.decision, Decision::Deny);
+    let req = server.join();
+    assert!(req.starts_with("POST /v1/messages "), "{}", req);
+    assert!(req.to_ascii_lowercase().contains("anthropic-version"));
+    assert!(!req.to_ascii_lowercase().contains("authorization:"));
+}
+
+#[test]
+fn http_reviewer_errors_on_bad_status_and_invalid_body() {
+    let server = MockServer::start(500, "oops".to_string(), 0);
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "m".to_string(),
+        api_key_env: String::new(),
+        timeout_ms: 2000,
+        api_style: "openai".to_string(),
+        max_tokens: 20,
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let err = reviewer
+        .review(&ReviewRequest {
+            command: "x".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .unwrap_err();
+    assert!(err.contains("500"), "{}", err);
+    let _ = server.join();
+
+    // 200 但模型返回非 JSON
+    let bad = serde_json::json!({
+        "choices": [{"message": {"content": "I think this is fine"}}]
+    })
+    .to_string();
+    let server2 = MockServer::start(200, bad, 0);
+    let cfg2 = LlmConfig {
+        base_url: server2.base_url.clone(),
+        ..cfg
+    };
+    let reviewer2 = HttpReviewer::from_config(&cfg2);
+    let err2 = reviewer2
+        .review(&ReviewRequest {
+            command: "x".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .unwrap_err();
+    assert!(!err2.is_empty());
+    let _ = server2.join();
+}
+
+#[test]
+fn http_reviewer_timeout_and_connection_refused() {
+    let server = MockServer::start(200, openai_body("allow", "late"), 400);
+    let cfg = LlmConfig {
+        base_url: server.base_url.clone(),
+        model: "m".to_string(),
+        api_key_env: String::new(),
+        timeout_ms: 100,
+        api_style: "openai".to_string(),
+        max_tokens: 20,
+    };
+    let reviewer = HttpReviewer::from_config(&cfg);
+    let start = std::time::Instant::now();
+    let err = reviewer
+        .review(&ReviewRequest {
+            command: "x".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .unwrap_err();
+    assert!(!err.is_empty());
+    assert!(start.elapsed() < Duration::from_millis(350), "should time out early");
+    let _ = server.join();
+
+    // 端口无人监听
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let cfg2 = LlmConfig {
+        base_url: format!("http://127.0.0.1:{}/v1", port),
+        timeout_ms: 300,
+        ..cfg
+    };
+    let reviewer2 = HttpReviewer::from_config(&cfg2);
+    assert!(reviewer2
+        .review(&ReviewRequest {
+            command: "x".to_string(),
+            cwd: "/tmp".to_string(),
+        })
+        .is_err());
+}

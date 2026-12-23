@@ -1,0 +1,60 @@
+# cmd-guard 策略配置
+#
+# 查找顺序：--policy 参数 > 环境变量 CMD_GUARD_POLICY
+#           > ~/.config/cmd-guard/policy.toml > 可执行文件同目录/policy.toml
+#           > 当前目录/policy.toml > 内置默认
+#
+# 修改后运行 `cmd-guard lint` 检查合法性与 allow/deny 冲突。
+
+[defaults]
+# 规则未决且模型不可用 / 失败时的默认结论。只能是 "ask"（默认）或 "deny"；
+# 写成其它值（包括 "allow"）会被 lint 报错，运行时 fail-safe 为 ask。
+decision = "ask"
+
+# 规则未决时是否调用小模型复核（默认 true）。
+# 若 [llm].base_url 为空，则不会发请求，直接走默认策略。
+llm_review = true
+
+# 只处理 Bash 工具的 PreToolUse 事件（默认 true）。
+# tool_name != "Bash" 时不输出任何 decision，让 Claude Code 正常权限流程接管。
+bash_only = true
+
+[deny]
+# 额外自定义 deny 规则（正则，作用于整条命令和每个拆分段）。
+# 示例：
+# patterns = [
+#   { id = "custom.no_npm_publish", pattern = "\\bnpm\\s+publish\\b", reason = "禁止发布包" },
+# ]
+patterns = []
+# 禁用的内置 deny 规则 id（谨慎使用）。
+disabled = []
+
+[allow]
+# 额外自定义 allow 规则（正则）。注意：deny 永远优先；allow 不能放行规则 deny 的命令。
+# 示例：
+# patterns = [
+#   { id = "custom.allow_make_test", pattern = "^make\\s+test$", reason = "允许运行测试" },
+# ]
+patterns = []
+# 禁用的内置 allow 规则 id。
+disabled = []
+
+[llm]
+# 小模型复核接口。支持 OpenAI 兼容（/v1/chat/completions）与 Anthropic 兼容（/v1/messages）。
+# 本地 CC Switch 网关地址示例；如接口风格不同请改 api_style 或 base_url。
+# 设为空字符串 "" 即关闭模型调用（直接走默认策略）。
+base_url = "http://127.0.0.1:15721/v1"
+model = "gpt-4o-mini"
+# API key 只从环境变量读取，禁止把密钥写进本文件。
+api_key_env = "CMD_GUARD_LLM_API_KEY"
+# 短超时（毫秒）；超时/异常/非法输出一律走 defaults.decision。
+timeout_ms = 3000
+# "openai" 或 "anthropic"
+api_style = "openai"
+max_tokens = 200
+
+[audit]
+# 审计日志目录；留空使用 ~/.orca/cmd-guard。
+# 也可用环境变量 CMD_GUARD_AUDIT_DIR 覆盖；CMD_GUARD_AUDIT_DISABLE=1 可临时关闭。
+dir = ""
+enabled = true

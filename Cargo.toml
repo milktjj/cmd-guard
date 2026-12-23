@@ -1,0 +1,26 @@
+[package]
+name = "cmd-guard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+description = "Claude Code PreToolUse 本地命令审核器：规则层为主 + 可选小模型复核"
+license = "MIT"
+
+[lib]
+name = "cmd_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cmd-guard"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.10"
+toml = "=0.8.19"
+ureq = { version = "=2.10.1", default-features = false, features = ["tls"] }
+
+[profile.release]
+strip = true
+lto = "thin"
