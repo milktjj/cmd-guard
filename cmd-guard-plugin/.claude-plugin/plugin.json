@@ -1,0 +1,9 @@
+{
+  "name": "cmd-guard",
+  "displayName": "cmd-guard",
+  "version": "0.1.0",
+  "description": "Claude Code PreToolUse 本地命令审核器：规则层为主 + 小模型复核（DeepSeek eco, low effort）。替代 auto mode 的 server-side classifier。",
+  "author": {
+    "name": "milk"
+  }
+}

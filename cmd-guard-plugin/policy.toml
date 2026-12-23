@@ -1,0 +1,73 @@
+# cmd-guard 策略配置
+#
+# 查找顺序：--policy 参数 > 环境变量 CMD_GUARD_POLICY
+#           > ~/.config/cmd-guard/policy.toml > 可执行文件同目录/policy.toml
+#           > 当前目录/policy.toml > 内置默认
+#
+# 修改后运行 `cmd-guard lint` 检查合法性与 allow/deny 冲突。
+
+[defaults]
+# 规则未决且模型不可用 / 失败时的默认结论。只能是 "ask"（默认）或 "deny"；
+# 写成其它值（包括 "allow"）会被 lint 报错，运行时 fail-safe 为 ask。
+decision = "ask"
+
+# 规则未决时是否调用小模型复核（默认 true）。
+# 若 [llm].base_url 为空，则不会发请求，直接走默认策略。
+llm_review = true
+
+# 只处理 Bash 工具的 PreToolUse 事件（默认 true）。
+# tool_name != "Bash" 时不输出任何 decision，让 Claude Code 正常权限流程接管。
+bash_only = true
+
+[deny]
+# 额外自定义 deny 规则（正则，作用于整条命令和每个拆分段）。
+# 示例：
+# patterns = [
+#   { id = "custom.no_npm_publish", pattern = "\\bnpm\\s+publish\\b", reason = "禁止发布包" },
+# ]
+patterns = []
+# 禁用的内置 deny 规则 id（谨慎使用）。
+disabled = []
+
+[allow]
+# 额外自定义 allow 规则（正则）。注意：deny 永远优先；allow 不能放行规则 deny 的命令。
+# 示例：
+# patterns = [
+#   { id = "custom.allow_make_test", pattern = "^make\\s+test$", reason = "允许运行测试" },
+# ]
+patterns = []
+# 禁用的内置 allow 规则 id。
+disabled = []
+
+[llm]
+# 小模型复核接口。本地 15721 是 CC Switch 聚合网关，实测为 Anthropic 风格
+# （POST /v1/messages，仅需 anthropic-version 头，不需要 API key）。
+# 如需 OpenAI 兼容接口：api_style = "openai"，base_url 指向对应 /v1。
+# 设为空字符串 "" 即关闭模型调用（直接走默认策略）。
+base_url = "http://127.0.0.1:15721/v1"
+model = "deepseek-v4.1-flash-eco-1214"
+# API key 只从环境变量读取，禁止把密钥写进本文件。
+# 本机 15721 网关无需鉴权，所以留空（不发送任何鉴权头）；
+# 如网关需要鉴权，改成环境变量名（例如 "CMD_GUARD_LLM_API_KEY"）并在环境里设置。
+api_key_env = ""
+# 超时（毫秒）；关闭 thinking 后模型实测 0.6–0.8s，5000ms 留足余量。
+# 超时/异常/非法输出一律走 defaults.decision，绝不放行。
+timeout_ms = 5000
+# "openai" 或 "anthropic"
+api_style = "anthropic"
+# 关闭 thinking 后模型直接输出 text 块 JSON；1024 留足余量防截断
+# （若不禁用 thinking，eco 模型会吃掉全部预算导致只有 thinking 块、无 text 块）。
+max_tokens = 1024
+# Anthropic 风格推理强度（output_config.effort + anthropic-beta: effort-2025-11-24）。
+# 可选 ""（不发送）/ "low" / "medium" / "high" / "xhigh"；openai 风格忽略此字段。
+effort = "low"
+# Anthropic 风格是否发送 "thinking": {"type": "disabled"}（默认 false）。
+# eco 模型开启 thinking 时会耗尽 max_tokens、只返回 thinking 块没有 text 块；
+# 设为 true 后实测 3/3 直接返回文本 JSON（可与 effort 并存）。
+disable_thinking = true
+
+[audit]
+# 审计日志目录；留空使用 ~/.orca/cmd-guard。
+# 也可用环境变量 CMD_GUARD_AUDIT_DIR 覆盖；CMD_GUARD_AUDIT_DISABLE=1 可临时关闭。
+dir = ""
+enabled = true

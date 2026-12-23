@@ -1,0 +1,15 @@
+{
+  "name": "cmd-guard-local",
+  "owner": {
+    "name": "milk",
+    "url": "https://github.com/milktjj"
+  },
+  "plugins": [
+    {
+      "name": "cmd-guard",
+      "source": "./cmd-guard-plugin",
+      "description": "Claude Code PreToolUse 本地命令审核器：规则层为主 + DeepSeek eco (low effort) 小模型复核，deny 一票否决、未决走默认 ask，审计到 ~/.orca/cmd-guard/。",
+      "version": "0.1.0"
+    }
+  ]
+}

@@ -343,10 +343,38 @@ cmd-guard last --dir /tmp/audit --json
 
 ---
 
-## 接入 Claude Code（本期仅提供示例，尚未安装）
+## 接入 Claude Code（Claude Code 插件 ①，已安装）
 
-> 本期**未修改** `~/.claude/settings.json`、未安装插件/挂 hook、未改动 CC Switch 或 Orca 配置。
-> 以下仅为后续接入参考。
+本机采用**本地 marketplace + 原地加载插件**方式接入，已安装并启用（user scope）：
+
+- `cmd-guard-plugin/`：插件本体。`hooks/hooks.json` 在 `PreToolUse`（matcher `Bash`）调用
+  `${CLAUDE_PLUGIN_ROOT}/bin/cmd-guard --policy ${CLAUDE_PLUGIN_ROOT}/policy.toml hook`，超时 15s。
+  `bin/cmd-guard`（release 二进制）与 `policy.toml` 是运行时副本：`bin/cmd-guard` 已被 `.gitignore` 的
+  `cmd-guard-plugin/bin/` 忽略（不入库），`policy.toml` 随仓库跟踪（每次改完需同步到插件目录）。
+- `.claude-plugin/marketplace.json`：本地 marketplace `cmd-guard-local`，`source: "./cmd-guard-plugin"`。
+- 安装命令（已执行过，此处留档）：
+
+  ```sh
+  claude plugin marketplace add /Users/milk/orca/projects/cmd-guard
+  claude plugin install cmd-guard@cmd-guard-local --scope user
+  ```
+
+  这会在 `~/.claude/settings.json` 的 `enabledPlugins` 加 `"cmd-guard@cmd-guard-local": true`，
+  并在 `extraKnownMarketplaces` 记 `cmd-guard-local` → 本地目录；插件按路径**原地/实时**加载，
+  改 `bin/cmd-guard` 或 `policy.toml` 后新会话即可生效（当前会话不自动重载）。
+
+更新二进制/策略的流程：
+
+```sh
+cargo build --release
+cp target/release/cmd-guard cmd-guard-plugin/bin/cmd-guard
+cp policy.toml cmd-guard-plugin/policy.toml
+claude plugin validate ./cmd-guard-plugin   # 可做校验
+```
+
+### 备选：settings.json 直接挂 hook（未采用）
+
+> 仅留档。当前没有在任何 settings.json 里写 `hooks.PreToolUse`；实际生效的是上面的插件。
 
 先构建并试跑：
 
