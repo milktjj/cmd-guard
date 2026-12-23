@@ -1215,25 +1215,51 @@ fn unwrap_argv(raw: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
                 }
             }
             "timeout" => {
-                wrappers.push(base);
-                i += 1;
-                // 跳过选项
-                while i < raw.len() {
-                    let a = &raw[i];
-                    if a == "-s" || a == "--signal" || a == "-k" || a == "--kill-after" {
-                        i += if i + 1 < raw.len() { 2 } else { 1 };
-                    } else if a.starts_with('-') && a != "--" {
-                        i += 1;
-                    } else if a == "--" {
-                        i += 1;
-                        break;
-                    } else {
+                // 仅支持 `timeout [-s SIG] [-k DUR] [--preserve-status] [--foreground] [--] DUR cmd...`
+                // 未知选项或非法时长时不剥离，让整段落到未决（ask）。
+                let mut j = i + 1;
+                let mut ok = true;
+                while j < raw.len() {
+                    let a = &raw[j];
+                    if a == "--" {
+                        j += 1;
                         break;
                     }
+                    if a == "-s" || a == "--signal" || a == "-k" || a == "--kill-after" {
+                        if j + 1 >= raw.len() {
+                            ok = false;
+                            break;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if a.starts_with("--signal=")
+                        || a.starts_with("--kill-after=")
+                        || (a.starts_with("-s") && a.len() > 2)
+                        || (a.starts_with("-k") && a.len() > 2)
+                    {
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(
+                        a.as_str(),
+                        "--preserve-status" | "--foreground" | "-v" | "--verbose"
+                    ) {
+                        j += 1;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        ok = false;
+                        break;
+                    }
+                    break;
                 }
-                // 跳过时长参数
-                if i < raw.len() {
-                    i += 1;
+                if ok && j < raw.len() && is_timeout_duration(&raw[j]) {
+                    j += 1; // 跳过时长参数
+                    wrappers.push(base);
+                    i = j;
+                } else {
+                    break;
                 }
             }
             "command" => {
@@ -1259,6 +1285,27 @@ fn unwrap_argv(raw: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
     }
 
     (raw[i..].to_vec(), wrappers, envs)
+}
+
+fn is_timeout_duration(s: &str) -> bool {
+    // 支持 GNU timeout 的时长形式：5、0.5、5s、2m、1h、500ms、1d
+    let core = s.strip_suffix("ms").unwrap_or(s);
+    let core = core
+        .strip_suffix(|c: char| matches!(c, 's' | 'm' | 'h' | 'd'))
+        .unwrap_or(core);
+    if core.is_empty() {
+        return false;
+    }
+    let mut parts = core.splitn(2, '.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if int_part.is_empty() || !int_part.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    match frac_part {
+        None => true,
+        Some(f) => !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()),
+    }
 }
 
 fn skip_options(raw: &[String], mut i: usize, with_value: &[&str], long_with_value: &[&str]) -> usize {

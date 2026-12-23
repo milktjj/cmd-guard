@@ -293,16 +293,22 @@ cmd-guard lint --json
 
 | 规则 id | 覆盖内容 |
 | --- | --- |
-| `allow.readonly` | 只读命令：`ls`、`cat`、`head`、`tail`、`rg`、`grep`、`find`（不含 `-delete/-exec/-ok/-fprint*`）、`pwd`、`wc`、`which`、`stat`、`file`（不含 `-C`）、`du`、`df`、`uname`、`whoami`、`id`、`date`（不含 `-s`）、`realpath`、`readlink`、`basename`、`dirname`、`tree`（不含 `-o`）、`diff`、`cmp`、`comm`、`sort`（不含 `-o/--compress-program`）、`uniq`、`tr`、`cut`、`column`、`nl`、`rev`、`tac`、`fold`、`fmt`、`paste`、`join`、`od`、`hexdump`、`strings`、`xxd`、`md5sum`/`sha*sum`、`cksum`、`type`、`groups`、`hostname`、`ps`、`lsof` 等；`true/false/:/test/[`；`command -v/-V` |
+| `allow.readonly` | 只读命令：`ls`、`cat`、`head`、`tail`、`rg`、`grep`、`find`（不含 `-delete/-exec/-ok/-fprint*`）、`pwd`、`wc`、`which`、`stat`、`file`（不含 `-C`）、`du`、`df`、`uname`、`whoami`、`id`、`date`（不含 `-s`）、`realpath`、`readlink`、`basename`、`dirname`、`tree`（不含 `-o`）、`diff`、`cmp`、`comm`、`sort`（不含 `-o/--compress-program`）、`uniq`、`tr`、`cut`、`column`、`nl`、`rev`、`tac`、`fold`、`fmt`、`paste`、`join`、`od`、`hexdump`、`strings`、`xxd`、`md5sum`/`sha*sum`、`cksum`、`type`、`groups`、`hostname`、`ps`、`lsof`、`lscpu`、`lsblk` 等；`free`（拒绝 `-s/-c` 等循环参数）、`vmstat`（仅常见只读标志与数字间隔/次数）；`true/false/:/test/[`；`command -v/-V` |
 | `allow.cd` | `cd`（无副作用） |
 | `allow.echo` | 无输出重定向（丢弃到 `/dev/null` 除外）且不含密钥变量/令牌字面量的 `echo` / `printf` |
 | `allow.git_readonly` | `git status/diff/log/show/blame/rev-parse/ls-files/ls-tree/describe/shortlog/name-rev/merge-base/show-ref/for-each-ref/check-ignore/count-objects/cat-file/grep/version`；只读 `branch`（无位置参数且无 `-d/-D/-m/-M/-c/-C/-f/...`）、`tag -l/--list/...`、`remote -v/show/get-url`、`config --get/--list/...`、`stash list/show`、`reflog`（非 expire/delete）、`worktree list`、`submodule status` |
-| `allow.assignment` | 仅 `FOO=bar` 环境变量赋值 |
+| `allow.assignment` | 仅 `FOO=bar` 环境变量赋值；以及 `export NAME=value ...` / `export NAME ...`（拒绝选项、敏感变量名、密钥字面量、敏感路径、值里的 `;`/`|`/反引号/重定向/`$((`；值里的 `$()` 会被词法器拆为独立嵌套段单独评估，嵌套段 deny 仍一票否决） |
 | `allow.cargo` | `cargo test/build/check/clippy/fmt/doc/metadata/version/tree`（拒绝 `--config`、`-Z`；`publish/run/install/add/update` 等不放行） |
 | `allow.sed_readonly` | `sed` 只读脚本（打印/替换到 stdout；拒绝 `-i/--in-place`、`-f/--file` 及脚本里的 `w/W/e/r/R` 等写文件/执行/读文件命令） |
 | `allow.awk_readonly` | `awk` 只读程序（拒绝 `system`、`getline`、管道输出、`close`/`fflush`、`@load`、`-f` 等） |
 | `allow.brew_readonly` | `brew` 只读子命令（`list/search/outdated/deps/config/info/--prefix/--version` 等；`install/uninstall/upgrade/reinstall/services` 等不放行） |
-| `allow.systemctl_readonly` | `systemctl` 只读子命令（`is-active/is-enabled/status/show/cat/list-units/list-unit-files/list-timers/--version/--help`；`start/stop/restart/enable/disable/mask` 等不放行） |
+| `allow.systemctl_readonly` | `systemctl` 只读子命令（`is-active/is-enabled/status/show/cat/list-units/list-unit-files/list-timers/--version/--help`）；允许常见展示标志 `-l/--full/--plain/--all/-a/--no-legend/--no-pager/-n N/--lines=`；`start/stop/restart/enable/disable/mask` 与 `-f/--follow` 等其它选项不放行 |
+| `allow.journalctl` | `journalctl` 只读日志查询：`-u/--unit`、`-n/--lines`、`--since/-S`、`--until/-U`、`-p/--priority`、`-b/--boot`、`-o/--output`、`--no-pager`、`--grep/-g`、`-t/--identifier`、`-c/--cursor`、`--after-cursor`、`--show-cursor`、`--utc`、`-q/--quiet`、`--reverse/-r`、`-k/--dmesg`、`-x`、`-e`、`-a/--all`、`-l/--full`、`--no-full`、`--no-hostname`、`--list-boots` 与日志过滤位置参数；拒绝 `-f/--follow`、`--file`、`--vacuum-*`、`--rotate/--flush/--sync/--relinquish-var/--setup-keys/--update-catalog` 与未知选项 |
+| `allow.dpkg_readonly` | `dpkg` 只读查询（`-l/--list`、`-s/--status`、`-L/--listfiles`、`-S/--search`、`--get-selections`、`--print-architecture`、`--print-foreign-architectures`、`--compare-versions`）与 `apt-cache` 只读子命令（`policy/show/showpkg/depends/rdepends/search/madison/pkgnames/stats`）；`dpkg -i/-r/-P/--configure/--unpack`、`apt-get` 全部不放行 |
+| `allow.niri` | `niri msg` 只读查询（`outputs/workspaces/workspace/windows/window/overview-state/focused-output/focused-window/pick-window`，可带 `--json/-j`）、`niri validate`、`niri --version/--help`；`niri msg action ...` 及未列出的 `niri msg` 子命令不放行 |
+| `allow.wayvncctl_readonly` | `wayvncctl client-list`、`output-list`（可带 `--json/-j`）；`set-output/output-set/output-cycle/client-disconnect` 等写操作不放行 |
+| `allow.x_readonly` | `xdotool` 只读查询（`search/getwindowgeometry/getdisplaygeometry/getwindowfocus/getmouselocation/version/help`，仅允许 `--sync` 与 `search` 的只读过滤选项）、`xdpyinfo`（无参数或 `-display <d>`）、`xrandr`（无参数或 `--query/-q`）；`key/type/click/mousemove/windowfocus/windowactivate/windowmove/windowsize/windowkill/exec` 等写/执行类不放行 |
+| `allow.docker_readonly` | `docker ps/images/inspect/logs/version/info`（拒绝 `-H/--host/--context` 等全局远程/配置选项与 `logs -f`）；`run/exec/rm/stop/restart/pull` 等不放行 |
 | `allow.ss` | `ss` 只读查询（仅 `-t/-n/-l/-p/-a/-u/-4/-6` 等；`-K/--kill`、`-X` 与过滤表达式不放行） |
 | `allow.ssh_readonly` | `ssh` 白名单选项 + 远端命令规则层全部 allow（递归评估，最多 4 层）；远端未决、未知选项、`-L/-R/-J/-F`、`ProxyCommand`/`LocalCommand`、敏感 `-i/IdentityFile` 不放行；远端 deny 报 `deny.ssh_remote` |
 | `allow.rm_tmp` | `rm` 仅删除 `/tmp/...`、`/private/tmp/...`、`/var/folders/...` 下的具体文件或子目录（拒绝目录本身、`*`、`..`、`--no-preserve-root` 等） |
@@ -323,7 +329,10 @@ cmd-guard lint --json
 - 可执行文件必须是裸命令名或位于标准目录（`/bin`、`/usr/bin`、`/usr/local/bin`、
   `/opt/homebrew/bin` 等）；`./ls`、`/tmp/ls` 不自动放行。
 - `env`、`timeout`、`xargs`、`nohup`、`time`、`nice`、`command` 会被剥离后检查内部命令
-  （`env FOO=1 ls` → allow，`xargs rm -rf /` → deny，裸 `env` / `xargs` 默认 `echo` 分别处理）。
+  （`env FOO=1 ls` → allow，`timeout 5 wayvncctl output-list` → allow，`xargs rm -rf /` → deny，
+  裸 `env` / `xargs` 默认 `echo` 分别处理）。`timeout` 支持
+  `[-s/--signal SIG] [-k/--kill-after DUR] [--preserve-status] [--foreground] [-v/--verbose] [--] DUR cmd...`，
+  未知选项或非法时长不剥离（落到未决 ask）。
 
 ---
 
@@ -493,6 +502,18 @@ cargo build --release
     `python -c "os.system(...)"`、`make`、`npm run`、脚本文件内容、两阶段下载后执行
     `curl -o f; sh f`）不做静态分析，会走未决 → 小模型/人工。
 - 网络命令（含普通 `curl` 获取网页）默认不在 allow 白名单，会走未决（ask 或模型复核）。
+- `ssh` 远端只读覆盖：远端命令按同一 policy 逐段评估，已覆盖常见只读诊断工具
+  `systemctl status/is-active/is-enabled/show/cat/list-*`、`journalctl`（只读）、`dpkg -l/-s/-L/-S/...`、
+  `apt-cache policy/show/...`、`niri msg` 查询子命令与 `niri validate`、`wayvncctl client-list/output-list`、
+  `xdotool` 只读查询/`xdpyinfo`/`xrandr --query`、`docker ps/images/inspect/logs`、`free`/`vmstat`/`lscpu`/`lsblk`，
+  以及 `sed -n`、`head`/`tail`/`grep`/`awk`/`strings`/`echo` 与 `export VAR=...` / `timeout N ...` 组合；
+  放行的审计理由会带远端规则名。**仍不自动放行（ask 或 deny）**：`sed -i`、`cat > file`/`tee`/`ln`/`chmod`/`kill`、
+  `systemctl restart/start/stop/enable/disable`、`apt-get install/remove/update`、`dpkg -i/-r/-P`、
+  `journalctl --vacuum-*/--rotate/--flush/--file/-f`、`niri msg action ...`、`wayvncctl set-output/client-disconnect`、
+  `xdotool key/type/click/window*`、`docker run/exec/rm/stop/restart`、`ssh` 无远端命令或隧道选项
+  （`-L/-R/-D/-J/-F`、`ProxyCommand`）；远端命中任意 deny 时整段报 `deny.ssh_remote`（如
+  `ssh host 'export NIRI_SOCKET=$(rm -rf /); niri msg windows'`）。`env`/`printenv`/`set` 有意不放行以避开
+  token 外发风险。
 - `git diff/log/show` 依赖仓库本身配置（如 external diff/textconv/pager）；`--ext-diff`、
   `--output`、`-c` 等已拒绝，但恶意仓库配置仍可能影响 git 行为，必要时可在 `[allow].disabled`
   中禁用 `allow.git_readonly`。

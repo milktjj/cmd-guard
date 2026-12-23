@@ -859,3 +859,519 @@ fn allow_optional_plist_sqlite_rules() {
         assert_ask(cmd);
     }
 }
+
+// ---------------- ssh 只读远程诊断扩展 ----------------
+
+#[test]
+fn allow_journalctl_readonly_and_reject_management() {
+    for cmd in [
+        "journalctl -u niri-remote.service --since \"2 minutes ago\" --no-pager | tail -12",
+        "journalctl -u x -n 50 --no-pager",
+        "journalctl -b -1 -u x --no-pager",
+        "journalctl -p err --since today --until now",
+        "journalctl --list-boots",
+        "journalctl -k -r --no-hostname --no-full",
+        "journalctl -xe -u x",
+        "journalctl --grep=error -u x",
+        "journalctl -o json -t sshd --no-pager",
+        "journalctl -S '-10 min' -U now --utc --quiet --reverse --all",
+        "journalctl -c cursor1 --after-cursor cursor0 --show-cursor",
+        "journalctl -u x _SYSTEMD_UNIT=x",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert!(
+            v.segments.iter().any(|s| s.rule.as_deref() == Some("allow.journalctl")),
+            "cmd={:?} verdict={:?}",
+            cmd,
+            v
+        );
+    }
+    let v = eval("ssh host 'journalctl -u niri-remote.service --since \"2 minutes ago\" --no-pager | tail -12'");
+    assert_eq!(v.decision, Decision::Allow, "{:?}", v);
+    assert_eq!(v.rule.as_deref(), Some("allow.ssh_readonly"), "{:?}", v);
+    assert!(v.reason.contains("allow.journalctl"), "{:?}", v);
+
+    for cmd in [
+        "journalctl -f",
+        "journalctl --follow -u x",
+        "journalctl --vacuum-time=1d",
+        "journalctl --vacuum-size=100M",
+        "journalctl --rotate",
+        "journalctl --flush",
+        "journalctl --sync",
+        "journalctl --relinquish-var",
+        "journalctl --setup-keys",
+        "journalctl --update-catalog",
+        "journalctl --file /var/log/messages",
+        "journalctl --bogus",
+        "journalctl -n",
+        "ssh host 'journalctl --vacuum-time=1d'",
+        "ssh host 'journalctl -f'",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_dpkg_and_apt_cache_readonly() {
+    for cmd in [
+        "dpkg -l",
+        "dpkg -l | grep xfce",
+        "dpkg -l 'xfce*'",
+        "dpkg --list",
+        "dpkg -s niri",
+        "dpkg --status niri",
+        "dpkg -L niri",
+        "dpkg --listfiles niri",
+        "dpkg -S /usr/bin/niri",
+        "dpkg --search niri",
+        "dpkg --get-selections",
+        "dpkg --get-selections 'xfce*'",
+        "dpkg --print-architecture",
+        "dpkg --print-foreign-architectures",
+        "dpkg --compare-versions 1.0 lt 2.0",
+        "apt-cache policy xfce4",
+        "apt-cache show xfce4",
+        "apt-cache showpkg xfce4",
+        "apt-cache depends xfce4",
+        "apt-cache rdepends xfce4",
+        "apt-cache search xfce",
+        "apt-cache madison xfce4",
+        "apt-cache pkgnames",
+        "apt-cache stats",
+        "apt-cache -q policy xfce4",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert!(
+            v.segments.iter().any(|s| s.rule.as_deref() == Some("allow.dpkg_readonly")),
+            "cmd={:?} verdict={:?}",
+            cmd,
+            v
+        );
+    }
+    for cmd in [
+        "ssh host 'dpkg -l | grep xfce4'",
+        "ssh host 'apt-cache policy xfce4'",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert!(v.reason.contains("allow.dpkg_readonly"), "{:?}", v);
+    }
+    for cmd in [
+        "dpkg -i x.deb",
+        "dpkg --install x.deb",
+        "dpkg -r x",
+        "dpkg -P x",
+        "dpkg --purge x",
+        "dpkg --configure x",
+        "dpkg --unpack x.deb",
+        "dpkg -l --bogus",
+        "dpkg -s",
+        "apt-get install x",
+        "apt-get remove x",
+        "apt-get update",
+        "apt-cache gencaches",
+        "apt-cache policy -o Dir::Etc=/tmp x",
+        "apt-cache --bogus policy x",
+        "ssh host 'dpkg -i x.deb'",
+        "ssh host 'apt-get install x'",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_niri_readonly_queries() {
+    for cmd in [
+        "niri msg outputs",
+        "niri msg workspaces",
+        "niri msg windows",
+        "niri msg workspace",
+        "niri msg workspace 2",
+        "niri msg window 3",
+        "niri msg overview-state",
+        "niri msg focused-output",
+        "niri msg focused-window",
+        "niri msg pick-window",
+        "niri msg windows --json",
+        "niri msg --json outputs",
+        "niri msg --help",
+        "niri --version",
+        "niri --help",
+        "niri validate",
+        "/usr/local/bin/niri validate",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert!(
+            v.segments.iter().any(|s| s.rule.as_deref() == Some("allow.niri")),
+            "cmd={:?} verdict={:?}",
+            cmd,
+            v
+        );
+    }
+    for cmd in [
+        "ssh host 'niri msg windows'",
+        "ssh host 'niri msg --help | head -20'",
+        "ssh host 'strings /usr/local/bin/niri | grep x; echo ---; /usr/local/bin/niri validate'",
+        "ssh host 'export NIRI_SOCKET=$(ls /run/user/0/niri.*.sock); niri msg windows'",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.ssh_readonly"), "{:?}", v);
+        assert!(v.reason.contains("allow.niri"), "{:?}", v);
+    }
+    for cmd in [
+        "niri msg action focus-workspace 1",
+        "niri msg action do-screen-transition",
+        "niri msg unknown",
+        "niri msg",
+        "niri",
+        "niri validate --extra",
+        "niri spawn x",
+        "niri session",
+        "niri msg outputs --bogus",
+        "ssh host 'niri msg action focus-workspace 2'",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_wayvncctl_readonly_and_timeout() {
+    for cmd in [
+        "wayvncctl client-list",
+        "wayvncctl output-list",
+        "wayvncctl client-list --json",
+        "wayvncctl --json output-list",
+        "timeout 5 wayvncctl client-list",
+        "timeout 5 wayvncctl output-list",
+        "timeout -s TERM --preserve-status 3 wayvncctl client-list",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert!(
+            v.segments.iter().any(|s| s.rule.as_deref() == Some("allow.wayvncctl_readonly")),
+            "cmd={:?} verdict={:?}",
+            cmd,
+            v
+        );
+    }
+    for cmd in [
+        "export WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/0; timeout 5 wayvncctl client-list",
+        "ssh host 'export WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/0; timeout 5 wayvncctl client-list'",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        if cmd.starts_with("ssh") {
+            assert!(v.reason.contains("allow.wayvncctl_readonly"), "{:?}", v);
+        } else {
+            assert!(
+                v.segments.iter().any(|s| s.rule.as_deref() == Some("allow.wayvncctl_readonly")),
+                "{:?}",
+                v
+            );
+            assert!(v.rule.as_deref().unwrap_or("").contains("allow.assignment"), "{:?}", v);
+        }
+    }
+    for cmd in [
+        "wayvncctl set-output HDMI-1",
+        "wayvncctl output-set HDMI-1",
+        "wayvncctl client-disconnect 1",
+        "wayvncctl output-cycle",
+        "wayvncctl client-list --bogus",
+        "wayvncctl",
+        "ssh host 'wayvncctl client-disconnect 1'",
+        "ssh host 'wayvncctl set-output HDMI-1'",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_timeout_wrapper_forms() {
+    for cmd in [
+        "timeout 5 ls",
+        "timeout 5 wayvncctl output-list",
+        "timeout -s KILL 5 ls",
+        "timeout -k 2 --preserve-status --foreground 5 ls",
+        "timeout 2.5s ls",
+        "timeout --signal=TERM 5 ls",
+        "timeout -- 5 ls",
+        "timeout 5 ls | head -3",
+    ] {
+        assert_allow(cmd);
+    }
+    for cmd in [
+        "timeout --bogus 5 ls",
+        "timeout -s",
+        "timeout abc ls",
+        "timeout 5",
+        "timeout",
+        "timeout 5 wayvncctl set-output HDMI-1",
+    ] {
+        assert_ask(cmd);
+    }
+    assert_deny("timeout 5 rm -rf /", "deny.rm_rf_root");
+    assert_deny("timeout 5 sh -c 'rm -rf /'", "deny.rm_rf_root");
+}
+
+#[test]
+fn allow_x_readonly_queries() {
+    for cmd in [
+        "xdotool search --name firefox",
+        "xdotool search --class Firefox",
+        "xdotool search --onlyvisible --name x",
+        "xdotool search --sync --name x",
+        "xdotool getwindowgeometry 12345",
+        "xdotool getwindowgeometry --shell 12345",
+        "xdotool getdisplaygeometry",
+        "xdotool getwindowfocus",
+        "xdotool getmouselocation --shell",
+        "xdotool version",
+        "xdpyinfo",
+        "xdpyinfo -display :0",
+        "xrandr",
+        "xrandr --query",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert!(
+            v.segments.iter().any(|s| s.rule.as_deref() == Some("allow.x_readonly")),
+            "cmd={:?} verdict={:?}",
+            cmd,
+            v
+        );
+    }
+    for cmd in [
+        "ssh host 'xdotool search --name firefox'",
+        "ssh host 'xdpyinfo -display :0'",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert!(v.reason.contains("allow.x_readonly"), "{:?}", v);
+    }
+    for cmd in [
+        "xdotool key a",
+        "xdotool type hello",
+        "xdotool keydown a",
+        "xdotool keyup a",
+        "xdotool click 1",
+        "xdotool mousemove 0 0",
+        "xdotool windowfocus 123",
+        "xdotool windowactivate 123",
+        "xdotool windowmove 123 0 0",
+        "xdotool windowsize 123 100 100",
+        "xdotool windowraise 123",
+        "xdotool windowkill 123",
+        "xdotool exec sh",
+        "xdotool windowunmap 123",
+        "xdotool search --bogus x",
+        "xdotool --bogus version",
+        "xdpyinfo -queryExtensions",
+        "xdpyinfo --ext",
+        "xrandr --output HDMI-1 --mode 1920x1080",
+        "ssh host 'xdotool key a'",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_export_assignment_and_deny_nested_danger() {
+    for cmd in [
+        "export X=1",
+        "export FOO",
+        "export WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/0",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.assignment"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "export NIRI_SOCKET=$(ls /run/user/0/niri.wayland-1.*.sock)",
+        "export NIRI_SOCKET=$(ls /run/user/0/niri.*.sock); niri msg windows",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        let rule = v.rule.as_deref().unwrap_or("");
+        assert!(rule.contains("allow.assignment"), "cmd={:?} rule={:?}", cmd, rule);
+        assert!(rule.contains("allow.readonly"), "cmd={:?} rule={:?}", cmd, rule);
+    }
+    // 引号内的 export 只是 echo 的字符串参数，不按 export 赋值解析
+    let v = eval("echo 'export X=1'");
+    assert_eq!(v.segments.len(), 1);
+    assert_eq!(v.decision, Decision::Allow, "{:?}", v);
+    assert_eq!(v.rule.as_deref(), Some("allow.echo"), "{:?}", v);
+
+    assert_deny("export X=$(rm -rf /)", "deny.rm_rf_root");
+    let v = eval("ssh host 'export NIRI_SOCKET=$(rm -rf /); niri msg windows'");
+    assert_eq!(v.decision, Decision::Deny, "{:?}", v);
+    assert_eq!(v.rule.as_deref(), Some("deny.ssh_remote"), "{:?}", v);
+    assert!(v.reason.contains("deny.rm_rf_root"), "{:?}", v);
+
+    for cmd in [
+        "export",
+        "export -p",
+        "export TOKEN=sk-abcdefghijklmnopqrstuv",
+        "export API_KEY=abc",
+        "export X=$GITHUB_TOKEN",
+        "export X=$((1+1))",
+        "export X='a;b'",
+        "export X=~/.ssh/id_rsa",
+        "export 1ABC=x",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_docker_readonly_and_reject_write_subcommands() {
+    for cmd in [
+        "docker ps",
+        "docker ps -a",
+        "docker ps --format '{{.Names}}'",
+        "docker images",
+        "docker inspect abc",
+        "docker logs abc",
+        "docker logs --tail 50 abc",
+        "docker version",
+        "docker info",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.docker_readonly"), "cmd={:?}", cmd);
+    }
+    let v = eval("ssh host 'docker ps'");
+    assert_eq!(v.decision, Decision::Allow, "{:?}", v);
+    assert!(v.reason.contains("allow.docker_readonly"), "{:?}", v);
+    for cmd in [
+        "docker run alpine",
+        "docker exec -it x sh",
+        "docker rm x",
+        "docker stop x",
+        "docker restart x",
+        "docker rmi x",
+        "docker pull x",
+        "docker --host tcp://x ps",
+        "docker ps -H tcp://x",
+        "docker logs -f abc",
+        "docker",
+        "docker inspect",
+        "ssh host 'docker run alpine'",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_system_info_readonly() {
+    for cmd in [
+        "free",
+        "free -h",
+        "free -m",
+        "free -h -t",
+        "vmstat",
+        "vmstat 1 3",
+        "vmstat -s",
+        "lscpu",
+        "lsblk",
+        "lsblk -f",
+    ] {
+        assert_allow(cmd);
+    }
+    for cmd in ["free -s 1", "free -c 2", "vmstat -x", "vmstat abc"] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn ssh_remote_diagnostics_end_to_end_and_boundaries() {
+    let allow_cases: &[(&str, &str)] = &[
+        (
+            "ssh host 'systemctl status niri-remote.service --no-pager -l | sed -n 1,8p'",
+            "allow.systemctl_readonly",
+        ),
+        (
+            "ssh -o ConnectTimeout=8 root@10.119.15.165 'systemctl status niri-remote.service --no-pager -l'",
+            "allow.systemctl_readonly",
+        ),
+        (
+            "systemctl status niri-remote.service --no-pager -l",
+            "allow.systemctl_readonly",
+        ),
+        (
+            "ssh host \"dpkg -l | grep xfce | awk '{print}'\"",
+            "allow.awk_readonly",
+        ),
+    ];
+    for (cmd, remote_rule) in allow_cases {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        if cmd.starts_with("ssh") {
+            assert!(v.reason.contains(remote_rule), "cmd={:?} verdict={:?}", cmd, v);
+        } else {
+            assert_eq!(v.rule.as_deref(), Some(*remote_rule), "cmd={:?} verdict={:?}", cmd, v);
+        }
+    }
+    for cmd in [
+        "ssh host 'sed -i s/a/b/ f'",
+        "ssh host 'systemctl restart niri-remote.service'",
+        "ssh host 'cat > /tmp/x'",
+        "ssh host 'cat > /etc/systemd/system/x.service <<EOF'",
+        "ssh host 'apt-get install x'",
+        "ssh host 'journalctl --vacuum-time=1d'",
+        "ssh host",
+        "ssh -L 8080:localhost:80 host 'ls'",
+        "ssh -R 8080:localhost:80 host 'ls'",
+        "ssh -J jump host 'ls'",
+        "ssh -o ProxyCommand='id' host 'ls'",
+    ] {
+        assert_ask(cmd);
+    }
+    let v = eval("ssh host 'rm -rf /'");
+    assert_eq!(v.decision, Decision::Deny, "{:?}", v);
+    assert_eq!(v.rule.as_deref(), Some("deny.ssh_remote"), "{:?}", v);
+    let v = eval("ssh -i ~/.ssh/id_rsa host ls");
+    assert_ne!(v.decision, Decision::Allow, "{:?}", v);
+}
+
+#[test]
+fn new_rule_ids_are_disableable_and_lint_clean() {
+    let ids = [
+        "allow.journalctl",
+        "allow.dpkg_readonly",
+        "allow.niri",
+        "allow.wayvncctl_readonly",
+        "allow.x_readonly",
+        "allow.docker_readonly",
+    ];
+    let disabled_list = ids
+        .iter()
+        .map(|id| format!("\"{}\"", id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let toml = format!("[allow]\ndisabled = [{}]\n", disabled_list);
+    let policy = Policy::from_toml_str(&toml).unwrap();
+    let report = cmd_guard::rules::lint_policy(&policy, None);
+    assert!(report.ok(), "{:?}", report);
+    assert!(
+        !report.warnings.iter().any(|w| w.contains("不是已知内置规则")),
+        "{:?}",
+        report.warnings
+    );
+    for cmd in [
+        "journalctl -u x",
+        "dpkg -l",
+        "apt-cache policy x",
+        "niri msg windows",
+        "wayvncctl client-list",
+        "xdotool getdisplaygeometry",
+        "docker ps",
+    ] {
+        let v = evaluate(cmd, Path::new("/tmp"), &policy, None, false);
+        assert_eq!(v.decision, Decision::Ask, "cmd={:?} verdict={:?}", cmd, v);
+    }
+}

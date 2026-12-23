@@ -44,6 +44,12 @@ pub fn builtin_rule_ids() -> Vec<&'static str> {
         "allow.awk_readonly",
         "allow.brew_readonly",
         "allow.systemctl_readonly",
+        "allow.journalctl",
+        "allow.dpkg_readonly",
+        "allow.niri",
+        "allow.wayvncctl_readonly",
+        "allow.x_readonly",
+        "allow.docker_readonly",
         "allow.ss",
         "allow.ssh_readonly",
         "allow.rm_tmp",
@@ -1424,6 +1430,14 @@ fn systemctl_readonly(argv: &[String]) -> bool {
             i += 1;
             continue;
         }
+        // status 等只读子命令的常见展示标志
+        if matches!(
+            a.as_str(),
+            "-l" | "--full" | "--plain" | "--all" | "-a" | "--no-legend"
+        ) {
+            i += 1;
+            continue;
+        }
         if a == "--version" || a == "--help" || a == "-h" {
             saw_help_or_version = true;
             i += 1;
@@ -1487,6 +1501,633 @@ fn ss_readonly(argv: &[String]) -> bool {
             if !matches!(ch, 't' | 'n' | 'l' | 'p' | 'a' | 'u' | '4' | '6') {
                 return false;
             }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 新增远程只读诊断工具规则
+// ---------------------------------------------------------------------------
+
+fn valid_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn sensitive_var_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+    ]
+    .iter()
+    .any(|k| upper.contains(k))
+}
+
+/// `export NAME=value ...` / `export NAME ...`：仅赋值，不含副作用。
+/// 值里的 `$()` 若未加引号会被词法器拆成独立嵌套段并单独评估；
+/// 单引号内的 `$()` 是字面文本，不会执行。这里额外拒绝 `$((`（算术展开
+/// 内的命令替换词法器未提取）、重定向/管道字符、密钥字面量与敏感路径。
+fn export_assignment_allowed(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "export" {
+        return false;
+    }
+    if argv.len() < 2 {
+        return false;
+    }
+    for a in &argv[1..] {
+        if a.starts_with('-') {
+            return false;
+        }
+        let (name, value) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (a.as_str(), None),
+        };
+        if !valid_var_name(name) || sensitive_var_name(name) {
+            return false;
+        }
+        if let Some(v) = value {
+            if v.chars()
+                .any(|c| matches!(c, ';' | '|' | '`' | '<' | '>' | '&' | '\n' | '\r'))
+            {
+                return false;
+            }
+            if v.contains("$((") {
+                return false;
+            }
+            if token_literal_re().is_match(v)
+                || secret_env_var_re().is_match(v)
+                || is_sensitive_path(v).is_some()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn journalctl_short_takes_value(ch: char) -> bool {
+    matches!(ch, 'u' | 'n' | 'p' | 'o' | 't' | 'c' | 'S' | 'U' | 'g')
+}
+
+fn journalctl_short_bool(ch: char) -> bool {
+    matches!(ch, 'b' | 'k' | 'r' | 'x' | 'q' | 'a' | 'l' | 'e')
+}
+
+fn looks_like_boot_id(s: &str) -> bool {
+    let t = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// journalctl 只读查询：拒绝 --file、--vacuum-*、--rotate/--flush/--sync/
+/// --setup-keys/--update-catalog/--relinquish-var 等管理操作与 -f/--follow。
+fn journalctl_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "journalctl" {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            // 后续均为日志过滤位置参数
+            return true;
+        }
+        if a.starts_with("--") {
+            let (name, inline_val) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (a.as_str(), None),
+            };
+            match name {
+                "--unit" | "--lines" | "--since" | "--until" | "--priority" | "--output"
+                | "--grep" | "--identifier" | "--cursor" | "--after-cursor" => {
+                    if inline_val.is_none() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                    }
+                }
+                "--boot" => {
+                    if inline_val.is_none()
+                        && i + 1 < argv.len()
+                        && looks_like_boot_id(&argv[i + 1])
+                    {
+                        i += 1;
+                    }
+                }
+                "--no-pager" | "--utc" | "--quiet" | "--reverse" | "--dmesg"
+                | "--list-boots" | "--show-cursor" | "--no-hostname" | "--no-full" | "--full"
+                | "--all" | "--no-legend" => {
+                    if inline_val.is_some() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0usize;
+            while j < chars.len() {
+                let ch = chars[j];
+                if journalctl_short_takes_value(ch) {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    if rest.is_empty() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                    }
+                    break;
+                }
+                if journalctl_short_bool(ch) {
+                    if ch == 'b' {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if !rest.is_empty() {
+                            if looks_like_boot_id(&rest) {
+                                break;
+                            }
+                            return false;
+                        }
+                        if i + 1 < argv.len() && looks_like_boot_id(&argv[i + 1]) {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    j += 1;
+                    continue;
+                }
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        // 位置参数：日志过滤字段允许
+        i += 1;
+    }
+    true
+}
+
+/// dpkg 只读查询：-l/--list、-s/--status、-L/--listfiles、-S/--search、
+/// --get-selections、--print-architecture/--print-foreign-architectures、
+/// --compare-versions；-i/-r/-P/--configure/--unpack 等安装/卸载操作一律拒绝。
+fn dpkg_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "dpkg" {
+        return false;
+    }
+    if argv.len() < 2 {
+        return false;
+    }
+    let op = argv[1].as_str();
+    let rest = &argv[2..];
+    match op {
+        "-l" | "--list" | "--get-selections" => {
+            rest.len() <= 1 && rest.iter().all(|a| !a.starts_with('-') || a == "-")
+        }
+        "-s" | "--status" | "-L" | "--listfiles" | "-S" | "--search" => {
+            !rest.is_empty() && rest.iter().all(|a| !a.starts_with('-') || a == "-")
+        }
+        "--print-architecture" | "--print-foreign-architectures" | "--version" | "--help" => {
+            rest.is_empty()
+        }
+        "--compare-versions" => {
+            rest.len() == 3
+                && matches!(rest[1].as_str(), "lt" | "le" | "eq" | "ne" | "ge" | "gt")
+        }
+        _ => false,
+    }
+}
+
+/// apt-cache 只读子命令：policy/show/showpkg/depends/rdepends/search/madison/
+/// pkgnames/stats；apt-get 不放行（install/remove/update 均写系统）。
+fn apt_cache_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "apt-cache" {
+        return false;
+    }
+    const READONLY_SUBS: &[&str] = &[
+        "policy",
+        "show",
+        "showpkg",
+        "depends",
+        "rdepends",
+        "search",
+        "madison",
+        "pkgnames",
+        "stats",
+    ];
+    const SAFE_FLAGS: &[&str] = &[
+        "-a",
+        "--all-versions",
+        "--no-all-versions",
+        "-n",
+        "--names-only",
+        "--full",
+        "-q",
+        "--quiet",
+        "-i",
+        "--installed",
+        "--important",
+        "--implicit",
+        "--pre-depends",
+        "--depends",
+        "--recommends",
+        "--suggests",
+        "--conflicts",
+        "--replaces",
+        "--breaks",
+        "--enhances",
+        "--recursive",
+        "-r",
+        "-s",
+        "--stats",
+        "--no-recommends",
+        "--no-suggests",
+        "--no-conflicts",
+        "--no-breaks",
+        "--no-replaces",
+        "--no-enhances",
+    ];
+    let mut sub: Option<&str> = None;
+    let mut end_opts = false;
+    for a in &argv[1..] {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') {
+            if SAFE_FLAGS.contains(&a.as_str()) {
+                continue;
+            }
+            return false;
+        }
+        if sub.is_none() {
+            if !READONLY_SUBS.contains(&a.as_str()) {
+                return false;
+            }
+            sub = Some(a.as_str());
+        }
+    }
+    sub.is_some()
+}
+
+/// niri（Wayland 合成器 CLI）只读查询：`niri msg` 的查询子命令、`niri validate`、
+/// `niri --version/--help`；`niri msg action ...` 与未列出的子命令不放行。
+fn niri_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "niri" {
+        return false;
+    }
+    if argv.len() < 2 {
+        return false;
+    }
+    match argv[1].as_str() {
+        "--version" | "-V" | "--help" | "-h" => argv.len() == 2,
+        "validate" => argv.len() == 2,
+        "msg" => {
+            let rest = &argv[2..];
+            if rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"))
+            {
+                return rest
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V" | "--json" | "-j"));
+            }
+            let mut idx = 0usize;
+            while idx < rest.len() && matches!(rest[idx].as_str(), "--json" | "-j") {
+                idx += 1;
+            }
+            if idx >= rest.len() {
+                return false;
+            }
+            let sub = rest[idx].as_str();
+            const QUERY_SUBS: &[&str] = &[
+                "outputs",
+                "workspaces",
+                "workspace",
+                "windows",
+                "window",
+                "overview-state",
+                "focused-output",
+                "focused-window",
+                "pick-window",
+            ];
+            if !QUERY_SUBS.contains(&sub) {
+                return false;
+            }
+            let mut positionals = 0usize;
+            for a in &rest[idx + 1..] {
+                if matches!(a.as_str(), "--json" | "-j") {
+                    continue;
+                }
+                if a.starts_with('-') {
+                    return false;
+                }
+                positionals += 1;
+                if positionals > 1 || !matches!(sub, "workspace" | "window") {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// wayvncctl 只读查询：client-list、output-list（可带 --json/-j）；
+/// set-output/output-set/client-disconnect/output-cycle 等写操作一律拒绝。
+fn wayvncctl_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "wayvncctl" {
+        return false;
+    }
+    let mut idx = 1usize;
+    while idx < argv.len() && matches!(argv[idx].as_str(), "--json" | "-j") {
+        idx += 1;
+    }
+    if idx >= argv.len() {
+        return false;
+    }
+    let sub = argv[idx].as_str();
+    let rest = &argv[idx + 1..];
+    let only_json = rest.iter().all(|a| matches!(a.as_str(), "--json" | "-j"));
+    match sub {
+        "--version" | "-V" | "--help" | "-h" | "version" | "help" => only_json,
+        "client-list" | "output-list" => only_json,
+        _ => false,
+    }
+}
+
+/// xdotool 只读查询：search/getwindowgeometry/getdisplaygeometry/getwindowfocus/
+/// getmouselocation/version/help；写/执行类（key/type/click/mousemove/window* 等）拒。
+fn xdotool_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "xdotool" {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < argv.len() && argv[i] == "--sync" {
+        i += 1;
+    }
+    if i >= argv.len() {
+        return false;
+    }
+    let sub = argv[i].as_str();
+    let args = &argv[i + 1..];
+    match sub {
+        "version" | "help" => args.is_empty(),
+        "getdisplaygeometry" => args.is_empty(),
+        "getmouselocation" | "getwindowfocus" => args
+            .iter()
+            .all(|a| matches!(a.as_str(), "--shell" | "-f" | "-s")),
+        "getwindowgeometry" => {
+            let mut positionals = 0usize;
+            for a in args {
+                if matches!(a.as_str(), "--shell" | "-s") {
+                    continue;
+                }
+                if a.starts_with('-') {
+                    return false;
+                }
+                positionals += 1;
+            }
+            positionals <= 1
+        }
+        "search" => {
+            let mut positionals = 0usize;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = &args[j];
+                if a == "--" {
+                    j += 1;
+                    while j < args.len() {
+                        if args[j].starts_with('-') {
+                            return false;
+                        }
+                        positionals += 1;
+                        j += 1;
+                    }
+                    break;
+                }
+                if a.starts_with('-') {
+                    if matches!(
+                        a.as_str(),
+                        "--onlyvisible" | "--all" | "--any" | "--sync" | "--shell"
+                    ) {
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(a.as_str(), "--name" | "--class" | "--classname" | "--role") {
+                        if j + 1 >= args.len() {
+                            return false;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if matches!(
+                        a.as_str(),
+                        "--pid" | "--maxdepth" | "--screen" | "--desktop" | "--limit"
+                    ) {
+                        if j + 1 >= args.len()
+                            || !args[j + 1].chars().all(|c| c.is_ascii_digit())
+                        {
+                            return false;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if let Some((k, v)) = a.split_once('=') {
+                        if matches!(k, "--name" | "--class" | "--classname" | "--role")
+                            && !v.is_empty()
+                        {
+                            j += 1;
+                            continue;
+                        }
+                        if matches!(
+                            k,
+                            "--pid" | "--maxdepth" | "--screen" | "--desktop" | "--limit"
+                        ) && !v.is_empty()
+                            && v.chars().all(|c| c.is_ascii_digit())
+                        {
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                positionals += 1;
+                j += 1;
+            }
+            positionals <= 1
+        }
+        _ => false,
+    }
+}
+
+fn xdpyinfo_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "xdpyinfo" {
+        return false;
+    }
+    match argv.len() {
+        1 => true,
+        3 => {
+            argv[1] == "-display"
+                && !argv[2].is_empty()
+                && !argv[2].starts_with('-')
+        }
+        _ => false,
+    }
+}
+
+fn xrandr_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "xrandr" {
+        return false;
+    }
+    argv.len() == 1 || (argv.len() == 2 && matches!(argv[1].as_str(), "--query" | "-q"))
+}
+
+/// docker 只读：ps/images/inspect/logs/version/info；run/exec/rm/stop/restart 等拒。
+fn docker_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "docker" {
+        return false;
+    }
+    if argv.len() < 2 || argv[1].starts_with('-') {
+        return false;
+    }
+    let sub = argv[1].as_str();
+    let args = &argv[2..];
+    let dangerous_opt = |a: &str| -> bool {
+        matches!(
+            a,
+            "-H" | "--host"
+                | "--context"
+                | "-c"
+                | "--config"
+                | "-D"
+                | "--debug"
+                | "--log-level"
+                | "--tls"
+                | "--tlsverify"
+                | "--tlscacert"
+                | "--tlscert"
+                | "--tlskey"
+        ) || a.starts_with("--host=")
+            || a.starts_with("--context=")
+            || a.starts_with("--config=")
+            || a.starts_with("--log-level=")
+            || a.starts_with("--tlscacert=")
+            || a.starts_with("--tlscert=")
+            || a.starts_with("--tlskey=")
+            || a == "--url"
+            || a.starts_with("--url=")
+    };
+    if args.iter().any(|a| dangerous_opt(a)) {
+        return false;
+    }
+    match sub {
+        "ps" | "images" => true,
+        "version" | "info" => args.iter().all(|a| a.starts_with('-')),
+        "inspect" | "logs" => {
+            if sub == "logs"
+                && args.iter().any(|a| {
+                    a == "-f" || a == "--follow" || a.starts_with("-f=") || a.starts_with("--follow=")
+                })
+            {
+                return false;
+            }
+            args.iter().any(|a| !a.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+fn free_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "free" {
+        return false;
+    }
+    for a in &argv[1..] {
+        if matches!(
+            a.as_str(),
+            "-b" | "-k"
+                | "-m"
+                | "-g"
+                | "-h"
+                | "-w"
+                | "-l"
+                | "-t"
+                | "-v"
+                | "--bytes"
+                | "--kibi"
+                | "--mebi"
+                | "--gibi"
+                | "--tebi"
+                | "--pebi"
+                | "--human"
+                | "--wide"
+                | "--lohi"
+                | "--total"
+                | "--version"
+                | "--help"
+        ) {
+            continue;
+        }
+        if a.starts_with('-')
+            && !a.starts_with("--")
+            && a.len() > 1
+            && a[1..].chars().all(|c| matches!(c, 'b' | 'k' | 'm' | 'g' | 'h' | 'w' | 'l' | 't'))
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn vmstat_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "vmstat" {
+        return false;
+    }
+    for a in &argv[1..] {
+        if a.starts_with('-') {
+            if !matches!(
+                a.as_str(),
+                "-a" | "-f"
+                    | "-s"
+                    | "-d"
+                    | "-D"
+                    | "-w"
+                    | "-W"
+                    | "-t"
+                    | "-h"
+                    | "-V"
+                    | "--wide"
+                    | "--timestamp"
+                    | "--help"
+                    | "--version"
+            ) {
+                return false;
+            }
+        } else if !a.chars().all(|c| c.is_ascii_digit()) {
+            return false;
         }
     }
     true
@@ -2055,7 +2696,7 @@ const READONLY_CMDS: &[&str] = &[
     "basename", "dirname", "tree", "diff", "cmp", "comm", "sort", "uniq", "tr", "cut", "column",
     "nl", "rev", "tac", "fold", "fmt", "paste", "join", "od", "hexdump", "strings", "xxd", "md5",
     "md5sum", "shasum", "sha1sum", "sha256sum", "sha512sum", "cksum", "type", "groups", "getconf",
-    "nproc", "arch", "sw_vers", "hostname", "uptime", "ps", "pgrep", "lsof",
+    "nproc", "arch", "sw_vers", "hostname", "uptime", "ps", "pgrep", "lsof", "lscpu", "lsblk",
 ];
 
 fn has_output_redirect_side_effect(seg: &Segment) -> bool {
@@ -2448,6 +3089,82 @@ pub fn segment_allow(
         }
         return None;
     }
+    if base == "journalctl" {
+        if enabled(disabled, "allow.journalctl") && journalctl_readonly(argv) {
+            return Some((
+                "allow.journalctl".to_string(),
+                "journalctl 只读日志查询（无 --vacuum/--rotate/--flush 等管理操作）".to_string(),
+            ));
+        }
+        return None;
+    }
+    if base == "dpkg" || base == "apt-cache" {
+        let ok = if base == "dpkg" {
+            dpkg_readonly(argv)
+        } else {
+            apt_cache_readonly(argv)
+        };
+        if enabled(disabled, "allow.dpkg_readonly") && ok {
+            return Some((
+                "allow.dpkg_readonly".to_string(),
+                format!("{} 只读查询子命令", base),
+            ));
+        }
+        return None;
+    }
+    if base == "niri" {
+        if enabled(disabled, "allow.niri") && niri_readonly(argv) {
+            return Some((
+                "allow.niri".to_string(),
+                "niri 只读查询/配置校验（不含 msg action）".to_string(),
+            ));
+        }
+        return None;
+    }
+    if base == "wayvncctl" {
+        if enabled(disabled, "allow.wayvncctl_readonly") && wayvncctl_readonly(argv) {
+            return Some((
+                "allow.wayvncctl_readonly".to_string(),
+                "wayvncctl 只读查询子命令".to_string(),
+            ));
+        }
+        return None;
+    }
+    if matches!(base, "xdotool" | "xdpyinfo" | "xrandr") {
+        let ok = match base {
+            "xdotool" => xdotool_readonly(argv),
+            "xdpyinfo" => xdpyinfo_readonly(argv),
+            _ => xrandr_readonly(argv),
+        };
+        if enabled(disabled, "allow.x_readonly") && ok {
+            return Some((
+                "allow.x_readonly".to_string(),
+                format!("{} 只读查询", base),
+            ));
+        }
+        return None;
+    }
+    if base == "docker" {
+        if enabled(disabled, "allow.docker_readonly") && docker_readonly(argv) {
+            return Some((
+                "allow.docker_readonly".to_string(),
+                "docker 只读查询子命令".to_string(),
+            ));
+        }
+        return None;
+    }
+    if base == "free" {
+        if enabled(disabled, "allow.readonly") && free_readonly(argv) {
+            return Some(("allow.readonly".to_string(), "free 只读内存信息".to_string()));
+        }
+        return None;
+    }
+    if base == "vmstat" {
+        if enabled(disabled, "allow.readonly") && vmstat_readonly(argv) {
+            return Some(("allow.readonly".to_string(), "vmstat 只读系统状态".to_string()));
+        }
+        return None;
+    }
     if base == "ss" {
         if enabled(disabled, "allow.ss") && ss_readonly(argv) {
             return Some(("allow.ss".to_string(), "ss 只读查询参数".to_string()));
@@ -2500,6 +3217,16 @@ pub fn segment_allow(
         // command -v/-V 查询
         if argv.len() >= 2 && (argv[1] == "-v" || argv[1] == "-V") {
             return Some(("allow.readonly".to_string(), "查询命令路径，无副作用".to_string()));
+        }
+        return None;
+    }
+
+    if base == "export" {
+        if enabled(disabled, "allow.assignment") && export_assignment_allowed(argv) {
+            return Some((
+                "allow.assignment".to_string(),
+                "export 仅设置 shell 环境变量，无外部副作用".to_string(),
+            ));
         }
         return None;
     }
