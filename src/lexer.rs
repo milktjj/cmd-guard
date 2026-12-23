@@ -69,6 +69,9 @@ pub struct Segment {
     pub wrappers: Vec<String>,
     /// 前缀环境变量赋值（KEY=VALUE）。
     pub env_assignments: Vec<String>,
+    /// 该段附带的 heredoc 正文（数据；仅在正文送给解释器时另行嵌套解析）。
+    #[serde(default)]
+    pub heredoc_bodies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -83,6 +86,8 @@ enum Tok {
     Word(String),
     Redir(String),
     Sep(Separator),
+    /// 指向 Scanner 已收集的 heredoc 正文（按出现顺序索引）。
+    HeredocRef(usize),
 }
 
 fn is_word_break(c: char) -> bool {
@@ -111,7 +116,7 @@ fn parse_inner(input: &str, depth: usize) -> ParsedCommand {
     }
 
     let mut scanner = Scanner::new(input);
-    let (toks, nested_scripts) = scanner.run();
+    let (toks, nested_scripts, heredocs) = scanner.run();
     parsed.errors.extend(scanner.errors);
 
     let (raw_segments, split_errors) = split_tokens(toks);
@@ -120,7 +125,15 @@ fn parse_inner(input: &str, depth: usize) -> ParsedCommand {
     let mut segments: Vec<Segment> = Vec::new();
     let mut extra_nested: Vec<String> = nested_scripts;
 
-    for (sep, raw_argv, redirects, raw) in raw_segments {
+    for (sep, raw_argv, redirects, raw, heredoc_ids) in raw_segments {
+        let Some((raw_argv, raw)) = strip_control_keywords(raw_argv, &redirects, raw, &heredoc_ids)
+        else {
+            continue;
+        };
+        let heredoc_bodies: Vec<String> = heredoc_ids
+            .iter()
+            .filter_map(|id| heredocs.get(*id).cloned())
+            .collect();
         let (argv, wrappers, env_assignments) = unwrap_argv(&raw_argv);
         // sh -c / eval 嵌套脚本
         if let Some(script) = extract_shell_script(&argv) {
@@ -135,7 +148,29 @@ fn parse_inner(input: &str, depth: usize) -> ParsedCommand {
             nested: depth > 0,
             wrappers,
             env_assignments,
+            heredoc_bodies,
         });
+    }
+
+    // heredoc 正文仅在送给解释器时作为嵌套脚本解析；否则只是数据，不生成段。
+    for idx in 0..segments.len() {
+        if segments[idx].heredoc_bodies.is_empty() {
+            continue;
+        }
+        let mut start = idx;
+        while start > 0 && segments[start].sep == Separator::Pipe {
+            start -= 1;
+        }
+        let mut end = idx;
+        while end + 1 < segments.len() && segments[end + 1].sep == Separator::Pipe {
+            end += 1;
+        }
+        let has_interpreter = (start..=end).any(|k| is_heredoc_interpreter(&segments[k]));
+        if has_interpreter {
+            for body in segments[idx].heredoc_bodies.clone() {
+                extra_nested.push(body);
+            }
+        }
     }
 
     // 递归解析所有嵌套脚本/子命令；嵌套段追加在同一列表并标记 nested。
@@ -152,11 +187,72 @@ fn parse_inner(input: &str, depth: usize) -> ParsedCommand {
     parsed
 }
 
+const HEREDOC_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"];
+const HEREDOC_SCRIPT_LANGS: &[&str] = &[
+    "python", "python3", "perl", "ruby", "node", "php", "lua",
+];
+
+/// 判断某段是否属于「heredoc 正文会被当作代码执行」的解释器段。
+/// shell 解释器始终递归解析；python 等脚本语言仅在无参数（直接读 stdin 脚本）时递归，
+/// `python3 - <<'EOF'` 这类带 `-` / 脚本参数的 heredoc 仍按数据、不拆段。
+fn is_heredoc_interpreter(seg: &Segment) -> bool {
+    let Some(cmd) = seg.argv.first() else {
+        return false;
+    };
+    let base = command_basename(cmd);
+    if HEREDOC_SHELLS.contains(&base) {
+        return true;
+    }
+    HEREDOC_SCRIPT_LANGS.contains(&base) && seg.argv.len() == 1
+}
+
+const CONTROL_STRIP_KEYWORDS: &[&str] = &[
+    "do", "then", "else", "elif", "fi", "done", "esac", "{", "}", "if", "while", "until", "!",
+];
+const CONTROL_DROP_HEADERS: &[&str] = &["for", "select", "case", "function"];
+
+/// 段首控制结构关键字处理：剥掉可执行前缀关键字；`for/select/case/function` 头部整段丢弃。
+fn strip_control_keywords(
+    mut raw_argv: Vec<String>,
+    redirects: &[Redirect],
+    mut raw: String,
+    heredoc_ids: &[usize],
+) -> Option<(Vec<String>, String)> {
+    loop {
+        let first = raw_argv.first()?.as_str();
+        if CONTROL_DROP_HEADERS.contains(&first) {
+            return None;
+        }
+        if CONTROL_STRIP_KEYWORDS.contains(&first) {
+            let k = raw_argv.remove(0);
+            if let Some(rest) = raw.strip_prefix(&k) {
+                raw = rest.trim_start().to_string();
+            }
+            continue;
+        }
+        break;
+    }
+    if raw_argv.is_empty() && redirects.is_empty() && heredoc_ids.is_empty() {
+        return None;
+    }
+    Some((raw_argv, raw))
+}
+
+#[derive(Debug, Clone)]
+struct PendingHeredoc {
+    delim: String,
+    strip_tabs: bool,
+    id: usize,
+    quoted: bool,
+}
+
 struct Scanner {
     chars: Vec<char>,
     i: usize,
     errors: Vec<String>,
     nested: Vec<String>,
+    heredocs: Vec<String>,
+    pending_heredocs: Vec<PendingHeredoc>,
 }
 
 impl Scanner {
@@ -166,6 +262,8 @@ impl Scanner {
             i: 0,
             errors: Vec::new(),
             nested: Vec::new(),
+            heredocs: Vec::new(),
+            pending_heredocs: Vec::new(),
         }
     }
 
@@ -173,7 +271,7 @@ impl Scanner {
         self.chars.get(self.i + offset).copied()
     }
 
-    fn run(&mut self) -> (Vec<Tok>, Vec<String>) {
+    fn run(&mut self) -> (Vec<Tok>, Vec<String>, Vec<String>) {
         let mut toks = Vec::new();
         while self.i < self.chars.len() {
             let c = self.chars[self.i];
@@ -183,6 +281,18 @@ impl Scanner {
                 }
                 '\n' => {
                     self.i += 1;
+                    if !self.pending_heredocs.is_empty() {
+                        let pending = std::mem::take(&mut self.pending_heredocs);
+                        for spec in pending {
+                            let body = self.read_heredoc_body(&spec);
+                            if !spec.quoted {
+                                self.extract_heredoc_substitutions(&body);
+                            }
+                            if spec.id < self.heredocs.len() {
+                                self.heredocs[spec.id] = body;
+                            }
+                        }
+                    }
                     toks.push(Tok::Sep(Separator::Newline));
                 }
                 '#' => {
@@ -243,7 +353,86 @@ impl Scanner {
                         toks.push(Tok::Word(word));
                     } else {
                         let op = self.scan_redir_op("");
-                        toks.push(Tok::Redir(op));
+                        let core = op.trim_start_matches(|ch: char| ch.is_ascii_digit());
+                        if core == "<<" || core == "<<-" {
+                            toks.push(Tok::Redir(op.clone()));
+                            let save = self.i;
+                            while matches!(self.peek(0), Some(' ') | Some('\t')) {
+                                self.i += 1;
+                            }
+                            let mut delim = String::new();
+                            let mut quoted = false;
+                            while self.i < self.chars.len() {
+                                let ch = self.chars[self.i];
+                                if is_word_break(ch) {
+                                    break;
+                                }
+                                match ch {
+                                    '\'' => {
+                                        quoted = true;
+                                        self.i += 1;
+                                        while self.i < self.chars.len()
+                                            && self.chars[self.i] != '\''
+                                        {
+                                            delim.push(self.chars[self.i]);
+                                            self.i += 1;
+                                        }
+                                        if self.i < self.chars.len() {
+                                            self.i += 1;
+                                        }
+                                    }
+                                    '"' => {
+                                        quoted = true;
+                                        self.i += 1;
+                                        while self.i < self.chars.len()
+                                            && self.chars[self.i] != '"'
+                                        {
+                                            if self.chars[self.i] == '\\'
+                                                && self.i + 1 < self.chars.len()
+                                            {
+                                                self.i += 1;
+                                                delim.push(self.chars[self.i]);
+                                                self.i += 1;
+                                            } else {
+                                                delim.push(self.chars[self.i]);
+                                                self.i += 1;
+                                            }
+                                        }
+                                        if self.i < self.chars.len() {
+                                            self.i += 1;
+                                        }
+                                    }
+                                    '\\' => {
+                                        quoted = true;
+                                        self.i += 1;
+                                        if self.i < self.chars.len() {
+                                            delim.push(self.chars[self.i]);
+                                            self.i += 1;
+                                        }
+                                    }
+                                    _ => {
+                                        delim.push(ch);
+                                        self.i += 1;
+                                    }
+                                }
+                            }
+                            if delim.is_empty() {
+                                self.i = save;
+                            } else {
+                                let id = self.heredocs.len();
+                                self.heredocs.push(String::new());
+                                self.pending_heredocs.push(PendingHeredoc {
+                                    delim: delim.clone(),
+                                    strip_tabs: core == "<<-",
+                                    id,
+                                    quoted,
+                                });
+                                toks.push(Tok::Word(delim));
+                                toks.push(Tok::HeredocRef(id));
+                            }
+                        } else {
+                            toks.push(Tok::Redir(op));
+                        }
                     }
                 }
                 c if c.is_ascii_digit() => {
@@ -274,7 +463,90 @@ impl Scanner {
                 }
             }
         }
-        (toks, std::mem::take(&mut self.nested))
+        if !self.pending_heredocs.is_empty() {
+            let missing: Vec<String> = self
+                .pending_heredocs
+                .iter()
+                .map(|p| p.delim.clone())
+                .collect();
+            self.errors.push(format!(
+                "未闭合的 heredoc（缺少结束标记 {}）",
+                missing.join(", ")
+            ));
+        }
+        (toks, std::mem::take(&mut self.nested), std::mem::take(&mut self.heredocs))
+    }
+
+    /// 未加引号的 heredoc 在 shell 中会做 `$()` / 反引号展开；抽出其中的嵌套脚本。
+    fn extract_heredoc_substitutions(&mut self, body: &str) {
+        let saved_chars = std::mem::replace(&mut self.chars, body.chars().collect());
+        let saved_i = self.i;
+        self.i = 0;
+        let mut out = String::new();
+        while self.i < self.chars.len() {
+            let c = self.chars[self.i];
+            match c {
+                '\\' => {
+                    self.i = (self.i + 2).min(self.chars.len());
+                }
+                '$' if self.peek(1) == Some('(') => {
+                    self.consume_dollar_paren(&mut out);
+                }
+                '`' => {
+                    self.consume_backtick(&mut out);
+                }
+                _ => {
+                    self.i += 1;
+                }
+            }
+        }
+        self.chars = saved_chars;
+        self.i = saved_i;
+    }
+
+    fn read_heredoc_body(&mut self, spec: &PendingHeredoc) -> String {
+        let mut body = String::new();
+        loop {
+            if self.i >= self.chars.len() {
+                self.errors.push(format!(
+                    "未闭合的 heredoc（缺少结束标记 {}）",
+                    spec.delim
+                ));
+                return body;
+            }
+            let line_start = self.i;
+            let mut j = self.i;
+            while j < self.chars.len() && self.chars[j] != '\n' {
+                j += 1;
+            }
+            let line: String = self.chars[line_start..j].iter().collect();
+            let line_no_cr = line.strip_suffix('\r').unwrap_or(&line);
+            let cmp_line = if spec.strip_tabs {
+                line_no_cr.trim_start_matches('\t')
+            } else {
+                line_no_cr
+            };
+            if cmp_line == spec.delim {
+                self.i = if j < self.chars.len() { j + 1 } else { j };
+                return body;
+            }
+            if spec.strip_tabs {
+                body.push_str(line_no_cr.trim_start_matches('\t'));
+            } else {
+                body.push_str(line_no_cr);
+            }
+            body.push('\n');
+            if j < self.chars.len() {
+                self.i = j + 1;
+            } else {
+                self.i = j;
+                self.errors.push(format!(
+                    "未闭合的 heredoc（缺少结束标记 {}）",
+                    spec.delim
+                ));
+                return body;
+            }
+        }
     }
 
     fn scan_redir_op(&mut self, prefix: &str) -> String {
@@ -289,6 +561,9 @@ impl Scanner {
                     self.i += 1;
                     if self.peek(0) == Some('<') {
                         op.push('<');
+                        self.i += 1;
+                    } else if self.peek(0) == Some('-') {
+                        op.push('-');
                         self.i += 1;
                     }
                 } else if self.peek(0) == Some('>') {
@@ -539,12 +814,15 @@ impl Scanner {
     }
 
     /// 从 `open_idx`（指向 '('）开始找匹配的 ')'，返回括号内文本并移动 self.i 到 ')' 之后。
+    /// 扫描时会跳过 heredoc 正文（含其中的括号/引号），避免 `$(cat <<'EOF' ... EOF)` 被误拆。
     fn extract_balanced(&mut self, open_idx: usize) -> Option<String> {
+        let len = self.chars.len();
         let mut j = open_idx + 1;
         let mut depth = 1usize;
         let mut in_single = false;
         let mut in_double = false;
-        while j < self.chars.len() {
+        let mut pending: Vec<(String, bool)> = Vec::new();
+        while j < len {
             let c = self.chars[j];
             if in_single {
                 if c == '\'' {
@@ -557,7 +835,7 @@ impl Scanner {
                 match c {
                     '"' => in_double = false,
                     '\\' => {
-                        j += 1; // skip escaped char
+                        j += 1;
                     }
                     _ => {}
                 }
@@ -566,11 +844,108 @@ impl Scanner {
             }
             match c {
                 '\\' => {
-                    j += 1;
+                    j = (j + 2).min(len);
+                    continue;
                 }
-                '\'' => in_single = true,
-                '"' => in_double = true,
-                '(' => depth += 1,
+                '\'' => {
+                    in_single = true;
+                    j += 1;
+                    continue;
+                }
+                '"' => {
+                    in_double = true;
+                    j += 1;
+                    continue;
+                }
+                '\n' => {
+                    j += 1;
+                    if !pending.is_empty() {
+                        let specs = std::mem::take(&mut pending);
+                        for (delim, strip_tabs) in specs {
+                            loop {
+                                if j >= len {
+                                    break;
+                                }
+                                let line_start = j;
+                                let mut e = j;
+                                while e < len && self.chars[e] != '\n' {
+                                    e += 1;
+                                }
+                                let line: String = self.chars[line_start..e].iter().collect();
+                                let line_no_cr = line.strip_suffix('\r').unwrap_or(&line);
+                                let cmp_line = if strip_tabs {
+                                    line_no_cr.trim_start_matches('\t')
+                                } else {
+                                    line_no_cr
+                                };
+                                let matched = cmp_line == delim;
+                                j = if e < len { e + 1 } else { e };
+                                if matched || j >= len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                '<' if j + 1 < len
+                    && self.chars[j + 1] == '<'
+                    && !(j + 2 < len && self.chars[j + 2] == '<') =>
+                {
+                    let mut k = j + 2;
+                    let strip_tabs = if k < len && self.chars[k] == '-' {
+                        k += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    while k < len && (self.chars[k] == ' ' || self.chars[k] == '\t') {
+                        k += 1;
+                    }
+                    let mut delim = String::new();
+                    while k < len {
+                        let ch = self.chars[k];
+                        if ch == '\'' || ch == '"' {
+                            let q = ch;
+                            k += 1;
+                            while k < len && self.chars[k] != q {
+                                if q == '"' && self.chars[k] == '\\' && k + 1 < len {
+                                    k += 1;
+                                }
+                                delim.push(self.chars[k]);
+                                k += 1;
+                            }
+                            if k < len && self.chars[k] == q {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        if ch == '\\' && k + 1 < len {
+                            delim.push(self.chars[k + 1]);
+                            k += 2;
+                            continue;
+                        }
+                        if ch == '\n'
+                            || ch == '\r'
+                            || ch.is_whitespace()
+                            || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                        {
+                            break;
+                        }
+                        delim.push(ch);
+                        k += 1;
+                    }
+                    if !delim.is_empty() {
+                        pending.push((delim, strip_tabs));
+                        j = k;
+                        continue;
+                    }
+                    j += 1;
+                    continue;
+                }
+                '(' => {
+                    depth += 1;
+                }
                 ')' => {
                     depth -= 1;
                     if depth == 0 {
@@ -583,26 +958,30 @@ impl Scanner {
             }
             j += 1;
         }
-        self.i = self.chars.len();
+        self.i = len;
         None
     }
 }
 
-/// 把 token 流拆成原始段：(前导分隔符, 参数, 重定向, 近似原始文本)。
-fn split_tokens(toks: Vec<Tok>) -> (Vec<(Separator, Vec<String>, Vec<Redirect>, String)>, Vec<String>) {
+/// 把 token 流拆成原始段：(前导分隔符, 参数, 重定向, 近似原始文本, heredoc 索引)。
+type RawSegment = (Separator, Vec<String>, Vec<Redirect>, String, Vec<usize>);
+
+fn split_tokens(toks: Vec<Tok>) -> (Vec<RawSegment>, Vec<String>) {
     let mut out = Vec::new();
     let mut errors = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut redirects: Vec<Redirect> = Vec::new();
+    let mut heredoc_ids: Vec<usize> = Vec::new();
     let mut raw_parts: Vec<String> = Vec::new();
     let mut pending_redir: Option<String> = None;
     let mut cur_sep = Separator::Start;
 
     let flush = |words: &mut Vec<String>,
                  redirects: &mut Vec<Redirect>,
+                 heredoc_ids: &mut Vec<usize>,
                  raw_parts: &mut Vec<String>,
                  cur_sep: &mut Separator,
-                 out: &mut Vec<(Separator, Vec<String>, Vec<Redirect>, String)>| {
+                 out: &mut Vec<RawSegment>| {
         if !words.is_empty() || !redirects.is_empty() {
             let raw = raw_parts.join(" ");
             out.push((
@@ -610,8 +989,11 @@ fn split_tokens(toks: Vec<Tok>) -> (Vec<(Separator, Vec<String>, Vec<Redirect>, 
                 std::mem::take(words),
                 std::mem::take(redirects),
                 raw,
+                std::mem::take(heredoc_ids),
             ));
             raw_parts.clear();
+        } else {
+            heredoc_ids.clear();
         }
         *cur_sep = Separator::Start;
     };
@@ -641,6 +1023,9 @@ fn split_tokens(toks: Vec<Tok>) -> (Vec<(Separator, Vec<String>, Vec<Redirect>, 
                 }
                 pending_redir = Some(op);
             }
+            Tok::HeredocRef(id) => {
+                heredoc_ids.push(id);
+            }
             Tok::Sep(sep) => {
                 if let Some(op) = pending_redir.take() {
                     errors.push(format!("重定向 `{}` 缺少目标", op));
@@ -652,6 +1037,7 @@ fn split_tokens(toks: Vec<Tok>) -> (Vec<(Separator, Vec<String>, Vec<Redirect>, 
                 flush(
                     &mut words,
                     &mut redirects,
+                    &mut heredoc_ids,
                     &mut raw_parts,
                     &mut cur_sep,
                     &mut out,
@@ -674,6 +1060,7 @@ fn split_tokens(toks: Vec<Tok>) -> (Vec<(Separator, Vec<String>, Vec<Redirect>, 
     flush(
         &mut words,
         &mut redirects,
+        &mut heredoc_ids,
         &mut raw_parts,
         &mut cur_sep,
         &mut out,

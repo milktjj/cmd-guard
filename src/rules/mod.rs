@@ -285,6 +285,15 @@ pub fn evaluate_rules(
     policy: &Policy,
     cwd: &Path,
 ) -> Result<RuleEvaluation, String> {
+    evaluate_rules_inner(parsed, policy, cwd, 0)
+}
+
+pub(crate) fn evaluate_rules_inner(
+    parsed: &ParsedCommand,
+    policy: &Policy,
+    cwd: &Path,
+    depth: usize,
+) -> Result<RuleEvaluation, String> {
     let patterns = policy.compile_patterns()?;
     let parse_failed = !parsed.errors.is_empty();
     let mut seg_verdicts: Vec<SegmentVerdict> = parsed
@@ -324,7 +333,7 @@ pub fn evaluate_rules(
     // 2) 逐段 deny（一票否决）；同时给其它段标注 allow/未决便于排查。
     let mut deny_hit: Option<(usize, String, String)> = None;
     for (i, seg) in parsed.segments.iter().enumerate() {
-        let hit = bash::segment_deny(seg, parsed, cwd, &policy.deny.disabled)
+        let hit = bash::segment_deny(seg, parsed, cwd, policy, depth)
             .or_else(|| custom_deny_hit(&patterns, &seg.raw));
         if let Some((rule, reason)) = hit {
             seg_verdicts[i].decision = Some(Decision::Deny);
@@ -336,7 +345,7 @@ pub fn evaluate_rules(
             continue;
         }
         if let Some((rule, reason)) = custom_allow_hit(&patterns, &seg.raw)
-            .or_else(|| bash::segment_allow(seg, &policy.allow.disabled))
+            .or_else(|| bash::segment_allow(seg, cwd, policy, depth))
         {
             seg_verdicts[i].decision = Some(Decision::Allow);
             seg_verdicts[i].rule = Some(rule);
@@ -410,7 +419,7 @@ pub fn evaluate_rules(
 
     for (i, seg) in parsed.segments.iter().enumerate() {
         let hit = custom_allow_hit(&patterns, &seg.raw)
-            .or_else(|| bash::segment_allow(seg, &policy.allow.disabled));
+            .or_else(|| bash::segment_allow(seg, cwd, policy, depth));
         match hit {
             Some((rule, reason)) => {
                 seg_verdicts[i].decision = Some(Decision::Allow);

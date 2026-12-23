@@ -86,6 +86,7 @@ fn hook_allow_and_deny_protocol() {
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
     assert!(reason.contains("allow.readonly"), "{}", reason);
+    assert!(reason.contains("允许："), "{}", reason);
 
     let out = run_hook(&hook_event("echo hi && rm -rf /", "s-deny"), &policy, &audit);
     assert_eq!(out.status, 0);
@@ -93,6 +94,7 @@ fn hook_allow_and_deny_protocol() {
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
     assert!(reason.contains("deny.rm_rf_root"), "{}", reason);
+    assert!(reason.contains("拒绝："), "{}", reason);
 }
 
 #[test]
@@ -106,6 +108,8 @@ fn hook_default_ask_for_undecided() {
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
     assert!(reason.contains("默认策略"), "{}", reason);
+    assert!(reason.starts_with("询问："), "{}", reason);
+    assert!(reason.contains("走默认策略（询问）"), "{}", reason);
     let entries = read_audit_lines(&audit);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["source"], "default");
@@ -327,13 +331,25 @@ fn test_subcommand_outputs() {
 
     let out = run_bin(&["test", "npm install", "--cwd", "/tmp/xyz"], None, &envs, None);
     assert_eq!(out.status, 0);
-    assert!(out.stdout.contains("decision: ask"), "{}", out.stdout);
-    assert!(out.stdout.contains("source:   default"), "{}", out.stdout);
-    assert!(out.stdout.contains("cwd:      /tmp/xyz"), "{}", out.stdout);
+    assert!(out.stdout.contains("命令: npm install"), "{}", out.stdout);
+    assert!(out.stdout.contains("工作目录: /tmp/xyz"), "{}", out.stdout);
+    assert!(out.stdout.contains("判定: 询问"), "{}", out.stdout);
+    assert!(out.stdout.contains("来源: 默认策略"), "{}", out.stdout);
+    assert!(out.stdout.contains("理由: "), "{}", out.stdout);
+    assert!(out.stdout.contains("调用模型: 否"), "{}", out.stdout);
+    assert!(out.stdout.contains("耗时: "), "{}", out.stdout);
 
     let out = run_bin(&["test", "ls -la"], None, &envs, None);
-    assert!(out.stdout.contains("decision: allow"), "{}", out.stdout);
+    assert!(out.stdout.contains("判定: 允许"), "{}", out.stdout);
+    assert!(out.stdout.contains("来源: 规则"), "{}", out.stdout);
     assert!(out.stdout.contains("allow.readonly"), "{}", out.stdout);
+
+    let out = run_bin(&["test", "rm -rf /"], None, &envs, None);
+    assert!(out.stdout.contains("判定: 拒绝"), "{}", out.stdout);
+    assert!(out.stdout.contains("来源: 规则"), "{}", out.stdout);
+    assert!(out.stdout.contains("规则: deny.rm_rf_root"), "{}", out.stdout);
+    assert!(out.stdout.contains("分段:"), "{}", out.stdout);
+    assert!(!out.stdout.contains("未决"), "{}", out.stdout);
 
     // --llm 但 base_url 为空 → 不联网，走默认
     let out = run_bin(&["test", "npm install", "--json", "--llm"], None, &envs, None);
@@ -352,7 +368,12 @@ fn lint_subcommand_exit_codes() {
     let good = write_policy(&dir, OFFLINE_POLICY);
     let out = run_bin(&["lint"], None, &[("CMD_GUARD_POLICY", &good)], None);
     assert_eq!(out.status, 0, "stdout={} stderr={}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("OK: 0 error"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("通过：0 个错误，1 个警告"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("警告:"), "{}", out.stdout);
 
     let dir2 = temp_dir("cli-lint-bad");
     let bad = write_policy(
@@ -361,7 +382,8 @@ fn lint_subcommand_exit_codes() {
     );
     let out = run_bin(&["lint"], None, &[("CMD_GUARD_POLICY", &bad)], None);
     assert_eq!(out.status, 1);
-    assert!(out.stdout.contains("FAILED"), "{}", out.stdout);
+    assert!(out.stdout.contains("失败："), "{}", out.stdout);
+    assert!(out.stdout.contains("错误:"), "{}", out.stdout);
     assert!(out.stdout.contains("冲突"), "{}", out.stdout);
 
     let out = run_bin(&["lint", "--json"], None, &[("CMD_GUARD_POLICY", &bad)], None);
@@ -388,9 +410,16 @@ fn stats_and_last_subcommands() {
 
     let out = run_bin(&["stats", "--dir", &audit_s], None, &envs, None);
     assert_eq!(out.status, 0);
-    assert!(out.stdout.contains("total: 3"), "{}", out.stdout);
-    assert!(out.stdout.contains("deny"), "{}", out.stdout);
-    assert!(out.stdout.contains("allow"), "{}", out.stdout);
+    assert!(out.stdout.contains("审计目录: "), "{}", out.stdout);
+    assert!(out.stdout.contains("总数: 3（今天: 3）"), "{}", out.stdout);
+    assert!(out.stdout.contains("按判定:"), "{}", out.stdout);
+    assert!(out.stdout.contains("按来源:"), "{}", out.stdout);
+    assert!(out.stdout.contains("命中规则排行:"), "{}", out.stdout);
+    assert!(out.stdout.contains("拒绝: 1"), "{}", out.stdout);
+    assert!(out.stdout.contains("允许: 1"), "{}", out.stdout);
+    assert!(out.stdout.contains("询问: 1"), "{}", out.stdout);
+    assert!(out.stdout.contains("规则: 2"), "{}", out.stdout);
+    assert!(out.stdout.contains("默认策略: 1"), "{}", out.stdout);
     assert!(out.stdout.contains("deny.rm_rf_root"), "{}", out.stdout);
 
     let out = run_bin(&["stats", "--dir", &audit_s, "--json"], None, &envs, None);
@@ -407,6 +436,10 @@ fn stats_and_last_subcommands() {
     assert_eq!(arr[0]["command"], "npm install");
 
     let out = run_bin(&["last", "2", "--dir", &audit_s], None, &envs, None);
+    assert!(out.stdout.contains("判定"), "{}", out.stdout);
+    assert!(out.stdout.contains("拒绝"), "{}", out.stdout);
+    assert!(out.stdout.contains("默认策略"), "{}", out.stdout);
+    assert!(out.stdout.contains("理由:"), "{}", out.stdout);
     assert!(out.stdout.contains("rm -rf /"), "{}", out.stdout);
     assert!(out.stdout.contains("npm install"), "{}", out.stdout);
     assert!(!out.stdout.contains("ls -la"), "{}", out.stdout);
@@ -414,7 +447,7 @@ fn stats_and_last_subcommands() {
     // 无记录目录
     let empty = temp_dir("cli-stats-empty");
     let out = run_bin(&["stats", "--dir", &empty.display().to_string()], None, &envs, None);
-    assert!(out.stdout.contains("total: 0"), "{}", out.stdout);
+    assert!(out.stdout.contains("总数: 0（今天: 0）"), "{}", out.stdout);
 }
 
 #[test]
@@ -544,6 +577,11 @@ fn test_llm_subcommand_end_to_end() {
     assert_eq!(v["decision"], "allow");
     assert_eq!(v["source"], "llm");
     assert_eq!(v["llm_used"], true);
+    assert!(
+        v["reason"].as_str().unwrap().starts_with("模型复核（允许）"),
+        "{}",
+        v["reason"]
+    );
     let req = mock.finish();
     assert!(req.contains("npm install"), "{}", req);
 
@@ -570,8 +608,18 @@ fn hook_llm_end_to_end_and_model_cannot_flip_deny() {
     assert_eq!(out.status, 0);
     let v = parse_hook_stdout(&out.stdout);
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.starts_with("允许：模型复核（允许）"), "{}", reason);
     let entries = read_audit_lines(&audit);
     assert_eq!(entries[0]["source"], "llm");
+    assert!(
+        entries[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("模型复核（允许）"),
+        "{}",
+        entries[0]["reason"]
+    );
     let _ = mock.finish();
 
     // 规则 deny：即使模型会返回 allow，也不应调用模型

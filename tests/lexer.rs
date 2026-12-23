@@ -131,3 +131,79 @@ fn assignment_only_segment() {
     assert!(p.segments[0].argv.is_empty());
     assert_eq!(p.segments[0].env_assignments.len(), 2);
 }
+
+#[test]
+fn heredoc_inside_command_substitution_has_no_parse_error() {
+    let cmd = "git commit -m \"$(cat <<'EOF'\nfix(llm): disable thinking\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>\nEOF\n)\"";
+    let p = parse(cmd);
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let seg = p.segments.iter().find(|s| s.argv.first().map(|x| x.as_str()) == Some("git")).unwrap();
+    assert_eq!(seg.argv[0], "git");
+}
+
+#[test]
+fn heredoc_piped_to_shell_is_nested_parsed() {
+    let p = parse("cat <<'EOF' | sh\nrm -rf /\nEOF");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert!(
+        p.segments.iter().any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]),
+        "{:?}",
+        p.segments
+    );
+}
+
+#[test]
+fn control_structure_body_segments_are_stripped() {
+    let p = parse("for i in 1 2 3; do echo $i; done");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert_eq!(p.segments.len(), 1, "{:?}", p.segments);
+    assert_eq!(p.segments[0].argv, vec!["echo", "$i"]);
+
+    let p = parse("if true; then rm -rf /; fi");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert!(p.segments.iter().any(|s| s.argv == vec!["rm", "-rf", "/"]), "{:?}", p.segments);
+    assert!(p.segments.iter().any(|s| s.argv == vec!["true"]), "{:?}", p.segments);
+
+    // 关键字只在段首生效
+    let p = parse("grep for file");
+    assert_eq!(p.segments.len(), 1);
+    assert_eq!(p.segments[0].argv, vec!["grep", "for", "file"]);
+}
+
+#[test]
+fn heredoc_body_is_not_split_into_segments() {
+    let p = parse("cat > /tmp/x.txt <<'EOF'\nhello\nEOF\ncat /tmp/x.txt");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert!(!p.segments.iter().any(|s| s.argv.first().map(|x| x.as_str()) == Some("hello")));
+    assert!(!p.segments.iter().any(|s| s.argv.first().map(|x| x.as_str()) == Some("EOF")));
+    let cat = &p.segments[0];
+    assert_eq!(cat.argv, vec!["cat"]);
+    assert!(cat.redirects.iter().any(|r| r.op == "<<" && r.target == "EOF"));
+}
+
+#[test]
+fn unquoted_heredoc_extracts_command_substitution() {
+    let p = parse("cat <<EOF\n$(rm -rf /)\nEOF");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]), "{:?}", p.segments);
+    // 引号界定符不展开
+    let p = parse("cat <<'EOF'\n$(rm -rf /)\nEOF");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert!(!p.segments.iter().any(|s| s.nested && s.argv.starts_with(&["rm".to_string()])), "{:?}", p.segments);
+}
+
+#[test]
+fn heredoc_dash_strips_tabs_and_allows_shell_stdin() {
+    let p = parse("sh <<-EOF\n\tls -la\n\tEOF");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["ls", "-la"]), "{:?}", p.segments);
+}
+
+#[test]
+fn python_dash_heredoc_is_data_not_segments() {
+    let p = parse("python3 - <<'EOF'\nimport os\nrm -rf /\nEOF");
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert!(!p.segments.iter().any(|s| s.nested), "{:?}", p.segments);
+    assert_eq!(p.segments.len(), 1);
+    assert_eq!(p.segments[0].argv[0], "python3");
+}

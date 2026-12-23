@@ -57,6 +57,7 @@ fn undecided_command_goes_to_stub_reviewer() {
     assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.source, Source::Llm);
     assert!(v.llm_used);
+    assert!(v.reason.starts_with("模型复核（允许）"), "{}", v.reason);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].command, "npm install");
@@ -73,6 +74,7 @@ fn stub_can_return_ask_and_deny() {
     let v = evaluate("npm install", Path::new("/tmp"), &p, Some(&r), true);
     assert_eq!(v.decision, Decision::Ask);
     assert_eq!(v.source, Source::Llm);
+    assert!(v.reason.starts_with("模型复核（询问）"), "{}", v.reason);
 
     let (r, _, _) = stub(Ok(ReviewOutput {
         decision: Decision::Deny,
@@ -81,6 +83,7 @@ fn stub_can_return_ask_and_deny() {
     let v = evaluate("npm install", Path::new("/tmp"), &p, Some(&r), true);
     assert_eq!(v.decision, Decision::Deny);
     assert_eq!(v.source, Source::Llm);
+    assert!(v.reason.starts_with("模型复核（拒绝）"), "{}", v.reason);
 }
 
 #[test]
@@ -179,7 +182,11 @@ fn parse_model_decision_variants() {
 
     let o = parse_model_decision(r#"{"decision":"allow"}"#).unwrap();
     assert_eq!(o.decision, Decision::Allow);
-    assert!(!o.reason.is_empty());
+    assert_eq!(o.reason, "模型未提供理由");
+
+    // 模型返回的中文理由原样保留，不做翻译
+    let o = parse_model_decision(r#"{"decision":"allow","reason":"只读命令，安全"}"#).unwrap();
+    assert_eq!(o.reason, "只读命令，安全");
 
     for bad in [
         "",
@@ -312,6 +319,11 @@ fn http_reviewer_openai_style() {
     assert!(req.contains("tiny-model"));
     assert!(req.contains("npm install"));
     assert!(req.contains("/tmp/proj"));
+    assert!(
+        req.contains("Simplified Chinese") && req.contains("简体中文"),
+        "system prompt 应要求中文理由: {}",
+        req
+    );
 }
 
 #[test]

@@ -384,7 +384,7 @@ fn undecided_goes_to_default_ask() {
     for cmd in [
         "echo hi > /tmp/out.txt",
         "npm install",
-        "cargo build --release",
+        "cargo run",
         "curl https://example.com",
         "git push origin main",
         "git reset --hard HEAD~1",
@@ -446,4 +446,416 @@ fn git_with_dangerous_global_config_not_auto_allowed() {
         assert_ask(cmd);
     }
     assert_allow("git -C /tmp status");
+}
+
+
+// ---------------- 控制结构 / heredoc / 新增 allow 规则 ----------------
+
+#[test]
+fn deny_control_structures() {
+    for (cmd, rule) in [
+        ("for i in 1 2 3; do rm -rf /; done", "deny.rm_rf_root"),
+        ("if true; then rm -rf /; fi", "deny.rm_rf_root"),
+        ("while true; do rm -rf /; done", "deny.rm_rf_root"),
+        ("{ rm -rf /; }", "deny.rm_rf_root"),
+        ("until false; do rm -rf /; done", "deny.rm_rf_root"),
+        ("if true; then echo hi; else rm -rf /; fi", "deny.rm_rf_root"),
+    ] {
+        assert_deny(cmd, rule);
+    }
+}
+
+#[test]
+fn allow_control_structures_with_safe_body() {
+    for cmd in [
+        "for i in 1 2 3; do echo $i; done",
+        "for f in a b; do echo $f; done",
+        "if true; then echo ok; fi",
+        "while true; do echo x; done",
+        "{ echo hi; }",
+    ] {
+        assert_allow(cmd);
+    }
+}
+
+#[test]
+fn allow_ssh_remote_readonly_and_deny_remote_danger() {
+    let allow_cases = [
+        "ssh root@host 'systemctl is-active niri-remote.service; pgrep -a wayvnc; ss -ltnp | grep 5901'",
+        "ssh -o ConnectTimeout=8 root@10.119.15.165 'systemctl is-active niri-remote.service'",
+        "ssh host 'ls -la; sed -n 1,5p x'",
+        "ssh -p 2222 -l root host 'systemctl status x --no-pager'",
+        "ssh -4 -q host 'cat /tmp/x.txt'",
+    ];
+    for cmd in allow_cases {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.ssh_readonly"), "cmd={:?} verdict={:?}", cmd, v);
+    }
+
+    let v = eval("ssh root@10.119.15.165 'rm -rf /'");
+    assert_eq!(v.decision, Decision::Deny, "{:?}", v);
+    assert_eq!(v.rule.as_deref(), Some("deny.ssh_remote"), "{:?}", v);
+    assert!(v.reason.contains("deny.rm_rf_root"), "{:?}", v);
+
+    let v = eval("ssh host 'for i in 1 2; do rm -rf /; done'");
+    assert_eq!(v.decision, Decision::Deny, "{:?}", v);
+    assert_eq!(v.rule.as_deref(), Some("deny.ssh_remote"), "{:?}", v);
+
+    for cmd in [
+        "ssh -o ProxyCommand='id' host ls",
+        "ssh -o LocalCommand='id' host ls",
+        "ssh -o PermitLocalCommand=yes host ls",
+        "ssh host",
+        "ssh -L 8080:localhost:80 host 'ls'",
+        "ssh -R 8080:localhost:80 host 'ls'",
+        "ssh -J jump host 'ls'",
+        "ssh -F /tmp/cfg host ls",
+        "ssh host 'systemctl restart niri-remote.service'",
+        "ssh host 'brew install jq'",
+        "ssh --unknown-opt host 'ls'",
+    ] {
+        assert_ask(cmd);
+    }
+    for cmd in [
+        "ssh -i ~/.ssh/id_rsa host ls",
+        "ssh -o IdentityFile=~/.ssh/id_ed25519 host ls",
+    ] {
+        let v = eval(cmd);
+        assert_ne!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+    }
+}
+
+#[test]
+fn allow_cargo_variants_and_reject_dangerous_subcommands() {
+    let v = eval("cargo test 2>&1 | tail -40");
+    assert_eq!(v.decision, Decision::Allow, "{:?}", v);
+    assert!(v.rule.as_deref().unwrap_or("").contains("allow.cargo"), "{:?}", v);
+    for cmd in [
+        "cargo test",
+        "cargo build --release --offline",
+        "cargo build --release",
+        "cargo check --all-targets",
+        "cargo clippy -- -D warnings",
+        "cargo fmt -- --check",
+        "cargo doc --no-deps",
+        "cargo metadata --format-version 1",
+        "cargo tree -p cmd-guard",
+    ] {
+        assert_allow(cmd);
+    }
+    for cmd in [
+        "cargo publish",
+        "cargo run",
+        "cargo install x",
+        "cargo add serde",
+        "cargo update",
+        "cargo test --config net.offline=true",
+        "cargo build --config=x=y",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_sed_readonly_variants() {
+    for cmd in [
+        "sed -n '1,5p' README.md",
+        "sed -n '520,600p' src/rules/mod.rs",
+        "sed -e 's/<[^>]*>/ /g'",
+        "sed 's/a/b/g' f.txt",
+        "sed -n '/foo/,/bar/p' f.txt",
+        "sed -E 's/foo/bar/I' f.txt",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.sed_readonly"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "sed -i 's/a/b/' file.txt",
+        "sed -i.bak 's/a/b/' file.txt",
+        "sed --in-place 's/a/b/' file.txt",
+        "sed --in-place=.bak 's/a/b/' file.txt",
+        "sed -f script.sed file.txt",
+        "sed 's/a/b/w out' f",
+        "sed 's/a/b/e' f",
+        "sed 'w out' f",
+        "sed 'r /etc/passwd' f",
+        "sed '1e ls' f",
+        "sed '1W out' f",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_awk_readonly_variants() {
+    for cmd in [
+        "awk 'NR<=80 {printf \"%s\\n\", $0}' file",
+        "awk -F: '{print $1}' file.txt",
+        "awk -v x=1 '{print x}' file.txt",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.awk_readonly"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "awk 'BEGIN{system(\"id\")}'",
+        "awk 'BEGIN{getline}'",
+        "awk '{print | \"sh\"}' file",
+        "awk 'NR>10 {print}' file",
+        "awk 'BEGIN{close(\"x\")}'",
+        "awk 'BEGIN{fflush()}'",
+        "awk '@load \"x\"'",
+        "awk -f prog.awk file",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_brew_readonly_variants() {
+    let v = eval("brew info --cask tigervnc 2>/dev/null | head -8");
+    assert_eq!(v.decision, Decision::Allow, "{:?}", v);
+    assert!(v.rule.as_deref().unwrap_or("").contains("allow.brew_readonly"), "{:?}", v);
+    for cmd in [
+        "brew list --cask",
+        "brew search jq",
+        "brew outdated",
+        "brew deps jq",
+        "brew config",
+        "brew --prefix",
+        "brew --version",
+    ] {
+        assert_allow(cmd);
+    }
+    for cmd in [
+        "brew install jq",
+        "brew uninstall --cask tigervnc",
+        "brew upgrade",
+        "brew reinstall jq",
+        "brew services list",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_systemctl_readonly_and_ss_variants() {
+    for cmd in [
+        "systemctl is-active niri-remote.service",
+        "systemctl is-enabled foo.service",
+        "systemctl status foo --no-pager",
+        "systemctl --no-pager -n 20 status foo",
+        "systemctl show foo",
+        "systemctl cat foo",
+        "systemctl list-units",
+        "systemctl list-unit-files",
+        "systemctl list-timers",
+        "systemctl --version",
+        "systemctl --help",
+        "ss -ltnp",
+        "ss -tnp",
+        "ss -t -n -l -p -a -u -4 -6",
+        "ss -ltnp | grep 5901",
+    ] {
+        assert_allow(cmd);
+    }
+    for cmd in [
+        "systemctl restart x",
+        "systemctl start x",
+        "systemctl stop x",
+        "systemctl enable x",
+        "systemctl disable x",
+        "systemctl mask x",
+        "ss -K",
+        "ss --kill",
+        "ss -X",
+        "ss -ltnp 'sport = :5901'",
+    ] {
+        assert_ask(cmd);
+    }
+}
+
+#[test]
+fn allow_rm_tmp_only_under_safe_temp_dirs() {
+    for cmd in [
+        "rm -rf /tmp/TVtest.app",
+        "rm -f /tmp/a.png /tmp/b.png",
+        "rm -rf /private/tmp/foo",
+        "rm -rf /var/folders/ab/cd/T/x",
+        "rm -v /tmp/x.txt",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.rm_tmp"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "rm -rf /tmp",
+        "rm -rf /tmp/",
+        "rm -rf /tmp/..",
+        "rm -rf /tmp/*",
+        "rm -rf /tmp/a/../b",
+        "rm -rf /private/tmp",
+        "rm -rf /var/folders",
+        "rm -rf ./build",
+        "rm -rf ~/.claude/foo",
+        "rm -rf /tmp/a --no-preserve-root",
+        "rm --bogus /tmp/a",
+    ] {
+        assert_ask(cmd);
+    }
+    assert_deny("rm -rf /", "deny.rm_rf_root");
+}
+
+#[test]
+fn allow_mkdir_safe_targets() {
+    for cmd in [
+        "mkdir -p /tmp/x",
+        "mkdir -p foo/bar",
+        "mkdir -p ~/orca/x",
+        "mkdir -p $HOME/orca/x",
+        "mkdir -p ~/.orca/x",
+        "mkdir -p /private/tmp/x",
+        "mkdir -m 755 /tmp/mydir",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.mkdir"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "mkdir -p /etc/x",
+        "mkdir -p /tmp/../etc/x",
+        "mkdir -p /tmp/*",
+        "mkdir -p /var/tmp/x",
+        "mkdir",
+        "mkdir -p /tmp",
+    ] {
+        assert_ask(cmd);
+    }
+    assert_deny("mkdir -p ~/.ssh/x", "deny.sensitive_write");
+}
+
+#[test]
+fn allow_orca_all_subcommands() {
+    for cmd in [
+        "orca bot memory forget --fact 'x'",
+        "orca bot memory --help",
+        "orca bot item set 49 --expected-version 1 --status needs-you --comment '长文本 内容'",
+        "orca bot item add --title t --description d",
+        "orca bot item comment 49 --text 'x'",
+        "orca bot item show 49",
+        "orca bot item list --all",
+        "orca bot item done 49",
+        "orca bot item cancel 49",
+        "orca bot work list",
+        "orca bot chats list",
+        "orca bot create x",
+        "orca bot delete x",
+        "orca orchestration send --to dispatch:x --subject s --body b",
+        "orca orchestration reply --id x --body b",
+        "orca orchestration approve --item 1",
+        "orca orchestration deny --item 1",
+        "orca orchestration worker-read --help",
+        "orca worktree ps",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.orca"), "cmd={:?} verdict={:?}", cmd, v);
+    }
+    assert_ask("orca_cli foo");
+    assert_ask("trueorca foo");
+    assert_deny("orca bot item list; rm -rf /", "deny.rm_rf_root");
+    assert_deny("orca bot item set 1 --comment 'x' && rm -rf ~", "deny.rm_rf_home");
+}
+
+#[test]
+fn allow_git_local_write_variants() {
+    let v = eval("git add a.txt && git commit -m \"msg\"");
+    assert_eq!(v.decision, Decision::Allow, "{:?}", v);
+    assert!(
+        v.rule.as_deref().unwrap_or("").contains("allow.git_local_write"),
+        "{:?}",
+        v
+    );
+    for cmd in [
+        "git add a.txt",
+        "git add -A",
+        "git commit -m \"msg\"",
+        "git commit -am \"msg\"",
+        "git commit --amend --no-edit",
+        "git commit --allow-empty -m \"msg\"",
+        "git -C /tmp add x",
+        "git add README.md policy.toml && git commit -m \"$(cat <<'EOF'\nfix(llm): disable thinking\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>\nEOF\n)\"",
+    ] {
+        assert_allow(cmd);
+    }
+    for cmd in [
+        "git commit -F msg.txt",
+        "git commit -m \"msg\" --template t",
+        "git commit -m",
+        "git -c core.fsmonitor=true add a.txt",
+        "git -c core.fsmonitor=true commit -m msg",
+        "git --exec-path=/tmp add a.txt",
+        "git push origin main",
+        "git push",
+    ] {
+        assert_ask(cmd);
+    }
+    assert_deny("git push --force origin main", "deny.git_push_force_main");
+}
+
+#[test]
+fn allow_optional_plist_sqlite_rules() {
+    for cmd in [
+        "sqlite3 ~/.cc-switch/cc-switch.db \"select value from settings where key='x'\"",
+        "sqlite3 /tmp/x.db \"PRAGMA table_info(settings)\"",
+        "sqlite3 -readonly x.db \"select 1;\"",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.sqlite3_readonly"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "sqlite3 x.db \"delete from t\"",
+        "sqlite3 x.db \"select 1; drop table t\"",
+        "sqlite3 x.db \".shell id\"",
+        "sqlite3 x.db \".backup /tmp/x\"",
+        "sqlite3 -cmd \".shell id\" x.db \"select 1\"",
+        "sqlite3 x.db",
+        "sqlite3 x.db \"PRAGMA journal_mode=WAL\"",
+    ] {
+        assert_ask(cmd);
+    }
+    for cmd in [
+        "sips -g pixelWidth -g pixelHeight /tmp/tv-check.png",
+        "sips --getProperty pixelWidth /tmp/tv-check.png",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.sips_readonly"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "sips -c 300 500 --cropOffset 500 1800 /tmp/tv-check.png --out /tmp/tv-crop.png",
+        "sips -z 100 100 /tmp/tv-check.png",
+        "sips --out /tmp/y.png -g pixelWidth /tmp/tv-check.png",
+        "sips /tmp/tv-check.png",
+    ] {
+        assert_ask(cmd);
+    }
+    for cmd in [
+        "defaults read /Applications/TigerVNC.app/Contents/Info.plist NSHighResolutionCapable",
+        "defaults read com.example.domain key",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "cmd={:?} verdict={:?}", cmd, v);
+        assert_eq!(v.rule.as_deref(), Some("allow.defaults_read"), "cmd={:?}", cmd);
+    }
+    for cmd in [
+        "defaults write com.example.domain key -bool true",
+        "defaults delete com.example.domain key",
+        "defaults read",
+    ] {
+        assert_ask(cmd);
+    }
 }

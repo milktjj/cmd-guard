@@ -91,7 +91,11 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
         Ok(v) => v,
         Err(e) => {
             let default_policy = Policy::default();
-            let reason = format!("policy 加载失败（fail-safe）: {}", e);
+            let reason = format!(
+                "{}：policy 加载失败（fail-safe）: {}",
+                default_policy.default_decision().label_zh(),
+                e
+            );
             let mut entry = AuditEntry::new(
                 "",
                 "",
@@ -161,10 +165,11 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
         eprintln!("cmd-guard: 审计写入失败（不影响判定）: {}", e);
     }
 
-    // 7) stdout 仅一行 JSON
+    // 7) stdout 仅一行 JSON（理由前缀用中文结论，rule id 保留英文标识符）
+    let label = verdict.decision.label_zh();
     let reason = match &verdict.rule {
-        Some(r) => format!("[{}] {}", r, verdict.reason),
-        None => verdict.reason.clone(),
+        Some(r) => format!("[{}] {}：{}", r, label, verdict.reason),
+        None => format!("{}：{}", label, verdict.reason),
     };
     let out = HookOutput::new(verdict.decision, reason);
     println!("{}", out.to_json_line());
@@ -173,6 +178,7 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
 
 fn emit_failsafe(policy: &Policy, tool_name: &str, reason: &str, elapsed_ms: u64) {
     let decision = policy.default_decision();
+    let reason = format!("{}：{}", decision.label_zh(), reason);
     let entry = AuditEntry::new(
         "",
         "",
@@ -181,7 +187,7 @@ fn emit_failsafe(policy: &Policy, tool_name: &str, reason: &str, elapsed_ms: u64
         decision,
         Source::Failsafe,
         None,
-        reason,
+        &reason,
         elapsed_ms,
     );
     if let Err(e) = audit::append_entry(policy, &entry) {
@@ -249,26 +255,26 @@ fn run_test(args: &[String], policy_arg: Option<&Path>) -> i32 {
             }
         }
     } else {
-        println!("command:  {}", command);
-        println!("cwd:      {}", cwd.display());
-        println!("decision: {}", verdict.decision);
-        println!("source:   {}", verdict.source);
-        println!("rule:     {}", verdict.rule.as_deref().unwrap_or("-"));
-        println!("reason:   {}", verdict.reason);
-        println!("llm_used: {}", verdict.llm_used);
-        println!("elapsed:  {}ms", verdict.elapsed_ms);
+        println!("命令: {}", command);
+        println!("工作目录: {}", cwd.display());
+        println!("判定: {}", verdict.decision.label_zh());
+        println!("来源: {}", verdict.source.label_zh());
+        println!("规则: {}", verdict.rule.as_deref().unwrap_or("-"));
+        println!("理由: {}", verdict.reason);
+        println!("调用模型: {}", if verdict.llm_used { "是" } else { "否" });
+        println!("耗时: {}ms", verdict.elapsed_ms);
         if !verdict.segments.is_empty() {
-            println!("segments:");
+            println!("分段:");
             for s in &verdict.segments {
                 let d = s
                     .decision
-                    .map(|d| d.as_str().to_string())
-                    .unwrap_or_else(|| "undecided".to_string());
+                    .map(|d| d.label_zh().to_string())
+                    .unwrap_or_else(|| "未决".to_string());
                 println!(
-                    "  [{}] {}{} rule={} `{}`",
+                    "  [{}] {}{} 规则={} `{}`",
                     s.index,
                     d,
-                    if s.nested { " (nested)" } else { "" },
+                    if s.nested { "（嵌套）" } else { "" },
                     s.rule.as_deref().unwrap_or("-"),
                     s.raw
                 );
@@ -318,24 +324,24 @@ fn run_lint(args: &[String], policy_arg: Option<&Path>) -> i32 {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     } else {
         match &report.policy_path {
-            Some(p) => println!("policy: {}", p),
-            None => println!("policy: (未找到 policy.toml，使用内置默认策略)"),
+            Some(p) => println!("策略文件: {}", p),
+            None => println!("策略文件: (未找到 policy.toml，使用内置默认策略)"),
         }
         for w in &report.warnings {
-            println!("warning: {}", w);
+            println!("警告: {}", w);
         }
         for e in &report.errors {
-            println!("error: {}", e);
+            println!("错误: {}", e);
         }
         if report.ok() {
             println!(
-                "OK: {} error(s), {} warning(s)",
+                "通过：{} 个错误，{} 个警告",
                 report.errors.len(),
                 report.warnings.len()
             );
         } else {
             println!(
-                "FAILED: {} error(s), {} warning(s)",
+                "失败：{} 个错误，{} 个警告",
                 report.errors.len(),
                 report.warnings.len()
             );
@@ -449,20 +455,20 @@ fn run_stats(args: &[String], policy_arg: Option<&Path>) -> i32 {
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
-        println!("audit dir: {}", dir.display());
-        println!("total: {} (today: {})", entries.len(), today_count);
-        println!("by decision:");
+        println!("审计目录: {}", dir.display());
+        println!("总数: {}（今天: {}）", entries.len(), today_count);
+        println!("按判定:");
         for (k, v) in &by_decision {
-            println!("  {:<8} {}", k, v);
+            println!("  {}: {}", zh_decision_label(k), v);
         }
-        println!("by source:");
+        println!("按来源:");
         for (k, v) in &by_source {
-            println!("  {:<8} {}", k, v);
+            println!("  {}: {}", zh_source_label(k), v);
         }
         if !by_rule.is_empty() {
             let mut rules: Vec<(&String, &u64)> = by_rule.iter().collect();
             rules.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-            println!("top rules:");
+            println!("命中规则排行:");
             for (k, v) in rules.into_iter().take(10) {
                 println!("  {:<32} {}", k, v);
             }
@@ -489,6 +495,11 @@ fn run_last(args: &[String], policy_arg: Option<&Path>) -> i32 {
     } else {
         if slice.is_empty() {
             println!("(无审计记录，目录: {})", dir.display());
+        } else {
+            println!(
+                "{:<24} {:<4} {:<8} {:<26} {}",
+                "时间", "判定", "来源", "规则", "命令"
+            );
         }
         for e in slice {
             let ts = entry_str(e, "ts");
@@ -498,15 +509,15 @@ fn run_last(args: &[String], policy_arg: Option<&Path>) -> i32 {
             let cmd = entry_str(e, "command");
             let reason = entry_str(e, "reason");
             println!(
-                "{}  {:<5} {:<8} {:<26} {}",
+                "{:<24} {:<4} {:<8} {:<26} {}",
                 ts,
-                decision,
-                source,
+                zh_decision_label(&decision),
+                zh_source_label(&source),
                 if rule.is_empty() { "-" } else { &rule },
                 truncate_display(&cmd, 100)
             );
             if !reason.is_empty() {
-                println!("    reason: {}", truncate_display(&reason, 160));
+                println!("   理由: {}", truncate_display(&reason, 160));
             }
         }
     }
@@ -524,7 +535,21 @@ fn truncate_display(s: &str, max: usize) -> String {
     }
 }
 
-#[allow(dead_code)]
-fn _decision_name(d: Decision) -> &'static str {
-    d.as_str()
+fn zh_decision_label(raw: &str) -> String {
+    match raw {
+        "allow" => Decision::Allow.label_zh().to_string(),
+        "ask" => Decision::Ask.label_zh().to_string(),
+        "deny" => Decision::Deny.label_zh().to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn zh_source_label(raw: &str) -> String {
+    match raw {
+        "rule" => Source::Rule.label_zh().to_string(),
+        "llm" => Source::Llm.label_zh().to_string(),
+        "default" => Source::Default.label_zh().to_string(),
+        "failsafe" => Source::Failsafe.label_zh().to_string(),
+        other => other.to_string(),
+    }
 }

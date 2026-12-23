@@ -7,9 +7,9 @@ server-side classifier（本机 Claude 经 CC Switch 15721 走非 Claude 上游�
 判定采用 **规则层为主 + 可选小模型复核** 两层结构：
 
 1. **规则层**：用自写的 shell 词法拆分器把命令拆成若干段（`;`、`&&`、`||`、`|`、`$(...)`、
-   反引号、进程替换、`sh -c` / `eval`、重定向、`sudo/env/xargs/timeout/...` 包裹），逐段匹配内置规则与
-   `policy.toml` 自定义规则。**任意一段 deny → 整条 deny（一票否决）**；所有段 allow → 整条 allow；
-   否则未决。
+   反引号、进程替换、`sh -c` / `eval`、重定向、`sudo/env/xargs/timeout/...` 包裹、控制结构关键字、
+   heredoc），逐段匹配内置规则与 `policy.toml` 自定义规则。**任意一段 deny → 整条 deny（一票否决）**；
+   所有段 allow → 整条 allow；否则未决。
 2. **小模型复核**（`defaults.llm_review = true` 且配置了 `[llm].base_url`）：只把规则未决的命令
    连同 `cwd` 发给模型，要求返回 `{"decision":"allow|ask|deny","reason":"..."}`。超时 / 异常 /
    输出不合法 → 走默认策略。模型**不能**翻规则 deny 的案；模型返回 deny 反而有效。
@@ -100,6 +100,9 @@ rustc 1.78 不支持 `edition2024` 的 crate，因此 `Cargo.lock` 锁定了以�
 {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow|deny|ask","permissionDecisionReason":"..."}}
 ```
 
+- JSON 字段 `permissionDecision` 保持英文枚举 `allow|deny|ask`（机器兼容）；`permissionDecisionReason`
+  为中文结论前缀：有命中规则时为 `[rule_id] 允许/询问/拒绝：...`，无规则时为 `允许/询问/拒绝：...`
+  （rule id 本身保留英文标识符）。
 - `tool_name != "Bash"`：stdout 为空（不输出 decision，让 Claude Code 正常权限流程接管）。
 - 退出码恒为 0；错误信息只走 stdout 的 `ask` 结论和 stderr（审计写失败的提示）。
 - 畸形输入（非 JSON、缺少 `tool_name`、缺少 `tool_input.command`、`command` 不是字符串）：
@@ -132,31 +135,45 @@ cmd-guard help | version
 `test` 默认**离线**：即使 `policy.toml` 里开了 `llm_review` 且配置了 `base_url`，也不会发请求，
 规则未决时直接显示默认策略结果；加 `--llm` 才会真正走小模型复核。
 
-示例：
+人类可读输出统一使用中文标签（`--json` 的字段名/枚举值仍为英文）；示例：
 
 ```sh
 $ cmd-guard test 'rm -rf /'
-decision: deny
-source:   rule
-rule:     deny.rm_rf_root
-reason:   递归删除根目录 /: rm ... /
-...
+命令: rm -rf /
+工作目录: /path/to/project
+判定: 拒绝
+来源: 规则
+规则: deny.rm_rf_root
+理由: 递归删除根目录 /: rm ... /
+调用模型: 否
+耗时: 0ms
+分段:
+  [0] 拒绝 规则=deny.rm_rf_root `rm -rf /`
+
 $ cmd-guard test 'echo hi && rm -rf ~'
-decision: deny
-source:   rule
-rule:     deny.rm_rf_home
+判定: 拒绝
+来源: 规则
+规则: deny.rm_rf_home
+理由: 递归删除主目录 ...
 ...
+
 $ cmd-guard test 'ls -la && git status'
-decision: allow
-source:   rule
-rule:     allow.readonly,allow.git_readonly
+判定: 允许
+来源: 规则
+规则: allow.readonly,allow.git_readonly
+理由: 规则层放行：...
 ...
+
 $ cmd-guard test 'npm install'
-decision: ask
-source:   default
-rule:     -
-reason:   规则未决（未覆盖或含副作用）: npm install；... 走默认策略（ask）
+判定: 询问
+来源: 默认策略
+规则: -
+理由: 规则未决（未覆盖或含副作用）: npm install；走默认策略（询问）
 ```
+
+`stats` 使用 `审计目录:`、`总数: N（今天: M）`、`按判定:`、`按来源:`、`命中规则排行:`；`last`
+使用中文表头、判定/来源中文标签和 `理由:` 前缀；`lint` 使用 `警告:`、`错误:` 以及
+`通过：0 个错误，0 个警告` / `失败：N 个错误，M 个警告`。
 
 ---
 
@@ -233,6 +250,17 @@ cmd-guard lint --json
 
 ## 内置 Bash 规则
 
+词法预处理要点：
+
+- 控制结构：段首的 `do`、`then`、`else`、`elif`、`fi`、`done`、`esac`、`{`、`}`、`if`、`while`、
+  `until`、`!` 会被剥离，`for` / `select` / `case` / `function` 头部段会被丢弃；控制结构体内
+  的实际命令仍会拆段审核（如 `for i in 1 2; do rm -rf /; done` 仍命中 `deny.rm_rf_root`）。
+- heredoc：识别 `<<`、`<<-` 与带引号/不带引号分隔符，记录重定向，正文按数据保存且不拆成命令段；
+  只有正文送给解释器时才递归解析：shell 解释器（`sh/bash/zsh/dash/ksh/fish/ash`）始终视为代码，
+  `python/python3/perl/ruby/node/php/lua` 仅在无参数（直接读 stdin）时视为代码，因此
+  `python3 - <<'EOF'` 的正文仍是数据；不带引号分隔符正文里的 `$()` / 反引号会提取为嵌套脚本，
+  `<<-` 会剥离行首 Tab。
+
 ### deny（一票否决）
 
 | 规则 id | 覆盖内容 |
@@ -252,6 +280,7 @@ cmd-guard lint --json
 | `deny.fork_bomb` | 递归自我管道后台函数（`:(){ :|:& };:` 等） |
 | `deny.curl_pipe_sh` | `curl/wget ... \| sh/bash/zsh/python/...`（含 `\| sudo sh`、`\| tee f \| sh`）；`bash -c "$(curl ...)"`、`eval "$(curl ...)"`、`bash <(curl ...)`、`source <(wget ...)` |
 | `deny.system_shutdown` | `shutdown`、`reboot`、`halt`、`poweroff` |
+| `deny.ssh_remote` | `ssh` 远端命令递归评估后命中任意 deny（含控制结构、管线、重定向等），或远端嵌套过深 / 评估失败；理由会写明远端命中的规则 id |
 
 嵌套与组合同样生效：
 
@@ -269,6 +298,20 @@ cmd-guard lint --json
 | `allow.echo` | 无输出重定向（丢弃到 `/dev/null` 除外）且不含密钥变量/令牌字面量的 `echo` / `printf` |
 | `allow.git_readonly` | `git status/diff/log/show/blame/rev-parse/ls-files/ls-tree/describe/shortlog/name-rev/merge-base/show-ref/for-each-ref/check-ignore/count-objects/cat-file/grep/version`；只读 `branch`（无位置参数且无 `-d/-D/-m/-M/-c/-C/-f/...`）、`tag -l/--list/...`、`remote -v/show/get-url`、`config --get/--list/...`、`stash list/show`、`reflog`（非 expire/delete）、`worktree list`、`submodule status` |
 | `allow.assignment` | 仅 `FOO=bar` 环境变量赋值 |
+| `allow.cargo` | `cargo test/build/check/clippy/fmt/doc/metadata/version/tree`（拒绝 `--config`、`-Z`；`publish/run/install/add/update` 等不放行） |
+| `allow.sed_readonly` | `sed` 只读脚本（打印/替换到 stdout；拒绝 `-i/--in-place`、`-f/--file` 及脚本里的 `w/W/e/r/R` 等写文件/执行/读文件命令） |
+| `allow.awk_readonly` | `awk` 只读程序（拒绝 `system`、`getline`、管道输出、`close`/`fflush`、`@load`、`-f` 等） |
+| `allow.brew_readonly` | `brew` 只读子命令（`list/search/outdated/deps/config/info/--prefix/--version` 等；`install/uninstall/upgrade/reinstall/services` 等不放行） |
+| `allow.systemctl_readonly` | `systemctl` 只读子命令（`is-active/is-enabled/status/show/cat/list-units/list-unit-files/list-timers/--version/--help`；`start/stop/restart/enable/disable/mask` 等不放行） |
+| `allow.ss` | `ss` 只读查询（仅 `-t/-n/-l/-p/-a/-u/-4/-6` 等；`-K/--kill`、`-X` 与过滤表达式不放行） |
+| `allow.ssh_readonly` | `ssh` 白名单选项 + 远端命令规则层全部 allow（递归评估，最多 4 层）；远端未决、未知选项、`-L/-R/-J/-F`、`ProxyCommand`/`LocalCommand`、敏感 `-i/IdentityFile` 不放行；远端 deny 报 `deny.ssh_remote` |
+| `allow.rm_tmp` | `rm` 仅删除 `/tmp/...`、`/private/tmp/...`、`/var/folders/...` 下的具体文件或子目录（拒绝目录本身、`*`、`..`、`--no-preserve-root` 等） |
+| `allow.mkdir` | `mkdir -p/-m` 创建安全路径（`/tmp`、`/private/tmp`、`$HOME` 下非敏感目录、相对安全路径等；`/etc`、`*`、`..` 等不放行；敏感路径仍由 deny 优先） |
+| `allow.orca` | argv[0] basename 为 `orca` 的全部子命令（`orca bot ...`、`orca orchestration ...`、`orca worktree ...` 等）；`orca_cli` 等非 `orca` 名称不匹配，且 deny 仍优先 |
+| `allow.git_local_write` | 本地写入：`git add`、`git commit`（`-m/-am/--amend --no-edit/--allow-empty` 等安全形式，支持 `<<'EOF'` 提交信息；拒绝 `-F/--template`、危险全局参数、push 等） |
+| `allow.sqlite3_readonly` | `sqlite3` 只读查询（`select`、无 `=` 的 `PRAGMA`；拒绝写语句、`.shell`、`.backup`、`-cmd` 等） |
+| `allow.sips_readonly` | `sips -g/--getProperty` 只读属性查询（拒绝裁剪/缩放/`--out`） |
+| `allow.defaults_read` | `defaults read`（至少 domain + key；`write/delete` 等不放行） |
 
 额外约束：
 
@@ -290,7 +333,9 @@ cmd-guard lint --json
   且 `[llm].base_url` 非空，且规则层**未决**（非 allow、非 deny）。
 - 请求：OpenAI 兼容 `POST <base_url>/chat/completions` 或 Anthropic 兼容
   `POST <base_url>/messages`（`base_url` 已含 `/v1` 会直接拼 `/chat/completions` 或 `/messages`）。
-  系统提示要求把命令当不可信数据处理并**只返回 JSON**；用户消息带 `cwd` 和截断到 8000 字符的命令。
+  系统提示要求把命令当不可信数据处理并**只返回 JSON**，且 `reason` 必须用简体中文写（简短 1–2 句、
+  不要英文）；用户消息带 `cwd` 和截断到 8000 字符的命令，并再次提醒中文理由。规则理由统一拼成
+  `模型复核（允许/询问/拒绝）: <理由>`。
 - 默认配置对应本机 CC Switch 15721 聚合网关（实测 Anthropic 风格）：模型
   `deepseek-v4.1-flash-eco-1214`，`api_key_env = ""`（免鉴权），`effort = "low"`，
   `disable_thinking = true`，`max_tokens = 1024`，`timeout_ms = 5000`。
@@ -311,9 +356,10 @@ cmd-guard lint --json
 - 超时：`timeout_ms`（clamp 100..120000，代码默认 3000ms、示例 policy 为 5000ms），
   阻塞调用，读取响应上限 256KB。
 - 解析：容忍 ``` 代码围栏与前后杂文本，取第一个 `{` 到最后一个 `}`；`decision` 只接受
-  `allow|ask|deny`。
+  `allow|ask|deny`；`reason` 原样保留（不翻译模型返回内容），缺失时为 `模型未提供理由`。
 - 失败（超时、连接失败、HTTP 非 2xx、响应非 JSON、输出不合法）→ 默认策略（`defaults.decision`），
-  `source=default`（明确写 `llm_used=true` 仅在确实发起过模型调用时；`Verdict` 中可查）。
+  `source=default`，理由为中文拼装（如 `...；模型复核失败，走默认策略（询问）: ...`；明确写
+  `llm_used=true` 仅在确实发起过模型调用时；`Verdict` 中可查）。
 - 规则 deny 永远不会调用模型；模型返回 `allow/ask/deny` 均只在规则未决前提下生效。
 - 测试注入：库层提供 `Reviewer` trait；集成测试用 stub 和本地 `127.0.0.1` mock HTTP server，
   不依赖外网。
@@ -437,19 +483,25 @@ cargo build --release
 ## 已知限制
 
 - 词法器是面向安全审核的轻量 shell 子集，不是完整 POSIX shell：
-  - here-doc / here-string 的正文会被当作普通文本/段扫描，可能偏保守（ask）或对正文中的
-    危险字样误 deny；未实现变量展开语义（`rm -rf "$DIR"` 这类动态目标无法静态判定，会落到
-    未决 ask）。
-  - 支持 `$(...)`、反引号、`<(...)`/`>(...)`、`sh/bash/zsh/dash/ksh/fish -c`、`eval`、`find -exec`；
-    其它间接执行（如 `python -c "os.system(...)"`、`make`、`npm run`、脚本文件内容、
-    两阶段下载后执行 `curl -o f; sh f`）不做静态分析，会走未决 → 小模型/人工。
+  - heredoc 正文默认按数据保存且不拆段（`python3 - <<'EOF'` 等仍按数据）；只有送给 shell 解释器
+    或裸脚本解释器（`python` 等无参数）时才递归解析正文，因此送给其它解释器/程序（如
+    `cat <<'EOF'`、`python3 script.py <<'EOF'`）的正文执行语义不做静态分析；不带引号分隔符正文里的
+    `$()`/反引号会提取，但变量展开语义仍未完整模拟（`rm -rf "$DIR"` 这类动态目标无法静态判定，
+    会落到未决 ask）。
+  - 支持 `$(...)`、反引号、`<(...)`/`>(...)`、`sh/bash/zsh/dash/ksh/fish -c`、`eval`、`find -exec`、
+    控制结构体拆段；`for/select/case/function` 头部参数本身不做语义分析；其它间接执行（如
+    `python -c "os.system(...)"`、`make`、`npm run`、脚本文件内容、两阶段下载后执行
+    `curl -o f; sh f`）不做静态分析，会走未决 → 小模型/人工。
 - 网络命令（含普通 `curl` 获取网页）默认不在 allow 白名单，会走未决（ask 或模型复核）。
 - `git diff/log/show` 依赖仓库本身配置（如 external diff/textconv/pager）；`--ext-diff`、
   `--output`、`-c` 等已拒绝，但恶意仓库配置仍可能影响 git 行为，必要时可在 `[allow].disabled`
   中禁用 `allow.git_readonly`。
 - `test` 默认离线，不会因 `llm_review=true` 发请求；需要真实模型结果请加 `--llm`。
+- 人类可读输出（`test` / `stats` / `last` / `lint` 和 hook 的 `permissionDecisionReason`）使用中文标签；
+  `--json` 输出与审计 JSONL 的 `decision`/`source` 字段保持英文枚举值以兼容机器处理，审计 `reason`
+  字段随判定理由为中文。
 - 审计日期为 UTC；审计文件不做自动清理（按天轮转，需用户自行归档）。
-- 小模型提示词已声明命令是不可信数据，但模型仍可能被提示注入影响；所以 **规则 deny 一票否决**
+- 小模型提示词已声明命令是不可信数据、并要求用简体中文写理由，但模型仍可能被提示注入影响；所以 **规则 deny 一票否决**
   且 fail-safe 绝不放行。默认 `policy.toml` 的 `[llm]` 指向本地 `15721`（Anthropic 风格、
   `deepseek-v4.1-flash-eco-1214`、`effort=low`、`disable_thinking=true`、`max_tokens=1024`、免鉴权）；如网关接口风格不同请调整
   `api_style` / `base_url` / `model`；模型不可用时 `timeout_ms`（默认示例 5000ms）超时后走默认策略。

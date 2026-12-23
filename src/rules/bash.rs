@@ -1,6 +1,8 @@
 //! 内置 Bash 规则集：deny（危险）与 allow（只读/无副作用）。
 
+use crate::decision::Decision;
 use crate::lexer::{command_basename, current_git_branch, ParsedCommand, Segment};
+use crate::rules::Policy;
 use regex::Regex;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -31,11 +33,26 @@ pub fn builtin_rule_ids() -> Vec<&'static str> {
         "deny.fork_bomb",
         "deny.curl_pipe_sh",
         "deny.system_shutdown",
+        "deny.ssh_remote",
         "allow.assignment",
         "allow.cd",
         "allow.echo",
         "allow.readonly",
         "allow.git_readonly",
+        "allow.cargo",
+        "allow.sed_readonly",
+        "allow.awk_readonly",
+        "allow.brew_readonly",
+        "allow.systemctl_readonly",
+        "allow.ss",
+        "allow.ssh_readonly",
+        "allow.rm_tmp",
+        "allow.mkdir",
+        "allow.orca",
+        "allow.git_local_write",
+        "allow.sqlite3_readonly",
+        "allow.sips_readonly",
+        "allow.defaults_read",
     ]
 }
 
@@ -815,6 +832,1090 @@ fn git_push_force(argv: &[String], cwd: &Path) -> Option<(String, String)> {
 
 
 
+// ---------------------------------------------------------------------------
+// 扩展 allow / ssh 远端规则
+// ---------------------------------------------------------------------------
+
+const MAX_SSH_DEPTH: usize = 4;
+
+#[derive(Debug, Clone)]
+enum SshEval {
+    Allow(String),
+    Deny(String, String),
+    Undecided,
+}
+
+fn ssh_option_key_allowed(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "connecttimeout"
+            | "batchmode"
+            | "stricthostkeychecking"
+            | "userknownhostsfile"
+            | "port"
+            | "loglevel"
+            | "user"
+            | "identityfile"
+            | "identitiesonly"
+            | "serveraliveinterval"
+            | "serveralivecountmax"
+    )
+}
+
+fn validate_ssh_o(opt: &str) -> Result<(), String> {
+    let trimmed = opt.trim();
+    let Some((key, value)) = trimmed.split_once('=') else {
+        return Err(format!("ssh -o 仅允许 Key=Value 白名单配置: {}", opt));
+    };
+    let key = key.trim();
+    if !ssh_option_key_allowed(key) {
+        return Err(format!("ssh -o 选项不在白名单: {}", key));
+    }
+    if key.eq_ignore_ascii_case("identityfile") && is_sensitive_path(value.trim()).is_some() {
+        return Err(format!("ssh -o IdentityFile 指向敏感路径: {}", value));
+    }
+    Ok(())
+}
+
+/// 解析 ssh 命令行，返回远端命令文本；任何非白名单选项 / 缺失远端命令 → Err（未决）。
+fn parse_ssh_remote(seg: &Segment) -> Result<String, String> {
+    let argv = &seg.argv;
+    if argv.is_empty() || command_basename(&argv[0]) != "ssh" {
+        return Err("不是 ssh 命令".to_string());
+    }
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if end_opts {
+            break;
+        }
+        if a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break; // destination
+        }
+        if a.starts_with("--") {
+            return Err(format!("不支持的 ssh 长选项: {}", a));
+        }
+        let chars: Vec<char> = a[1..].chars().collect();
+        let mut j = 0usize;
+        while j < chars.len() {
+            match chars[j] {
+                '4' | '6' | 'q' | 'v' | 'n' | 'T' | 't' | 'C' | 'A' | 'a' | 'x' | 'X' | 'Y' => {
+                    j += 1;
+                }
+                'o' => {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        i += 1;
+                        if i >= argv.len() {
+                            return Err("ssh -o 缺少参数".to_string());
+                        }
+                        argv[i].clone()
+                    };
+                    validate_ssh_o(&val)?;
+                    break;
+                }
+                'p' => {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        i += 1;
+                        if i >= argv.len() {
+                            return Err("ssh -p 缺少端口".to_string());
+                        }
+                        argv[i].clone()
+                    };
+                    let valid_port = !val.is_empty()
+                        && val.chars().all(|c| c.is_ascii_digit())
+                        && val.parse::<u32>().map(|n| n >= 1 && n <= 65535).unwrap_or(false);
+                    if !valid_port {
+                        return Err(format!("ssh -p 端口非法: {}", val));
+                    }
+                    break;
+                }
+                'l' => {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        i += 1;
+                        if i >= argv.len() {
+                            return Err("ssh -l 缺少用户".to_string());
+                        }
+                        argv[i].clone()
+                    };
+                    if val.is_empty() || val.contains(char::is_whitespace) {
+                        return Err("ssh -l 用户非法".to_string());
+                    }
+                    break;
+                }
+                'i' => {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        i += 1;
+                        if i >= argv.len() {
+                            return Err("ssh -i 缺少身份文件".to_string());
+                        }
+                        argv[i].clone()
+                    };
+                    if val.is_empty() || is_sensitive_path(&val).is_some() {
+                        return Err(format!("ssh -i 身份文件不允许: {}", val));
+                    }
+                    break;
+                }
+                other => {
+                    return Err(format!("不支持的 ssh 选项 -{}", other));
+                }
+            }
+        }
+        i += 1;
+    }
+    if i >= argv.len() {
+        return Err("ssh 缺少目标主机".to_string());
+    }
+    let destination = &argv[i];
+    if destination.is_empty() || destination.starts_with('-') {
+        return Err("ssh 目标主机非法".to_string());
+    }
+    let remote_args = &argv[i + 1..];
+    if remote_args.is_empty() {
+        return Err("ssh 未提供远端命令（交互登录不放行）".to_string());
+    }
+    let remote = remote_args.join(" ");
+    if remote.trim().is_empty() {
+        return Err("ssh 远端命令为空".to_string());
+    }
+    Ok(remote)
+}
+
+fn ssh_remote_eval(seg: &Segment, cwd: &Path, policy: &Policy, depth: usize) -> SshEval {
+    let remote = match parse_ssh_remote(seg) {
+        Ok(r) => r,
+        Err(_) => return SshEval::Undecided,
+    };
+    if depth >= MAX_SSH_DEPTH {
+        return SshEval::Undecided;
+    }
+    let parsed = crate::lexer::parse(&remote);
+    match crate::rules::evaluate_rules_inner(&parsed, policy, cwd, depth + 1) {
+        Ok(ev) => match ev.decision {
+            Some(Decision::Allow) => {
+                SshEval::Allow(ev.rule.unwrap_or_else(|| "allow".to_string()))
+            }
+            Some(Decision::Deny) => SshEval::Deny(
+                ev.rule.unwrap_or_else(|| "deny".to_string()),
+                ev.reason,
+            ),
+            _ => SshEval::Undecided,
+        },
+        Err(_) => SshEval::Undecided,
+    }
+}
+
+fn cargo_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "cargo" {
+        return false;
+    }
+    if argv.len() < 2 {
+        return false;
+    }
+    let sub = argv[1].as_str();
+    if !matches!(
+        sub,
+        "test" | "build" | "check" | "clippy" | "fmt" | "doc" | "metadata" | "version" | "tree"
+    ) {
+        return false;
+    }
+    for a in &argv[2..] {
+        if a == "--config" || a.starts_with("--config=") || a == "-Z" || a.starts_with("-Z") {
+            return false;
+        }
+    }
+    true
+}
+
+fn sed_skip_delimited(chars: &[char], i: &mut usize, delim: char) -> bool {
+    while *i < chars.len() {
+        let c = chars[*i];
+        if c == '\\' {
+            if *i + 1 >= chars.len() {
+                return false;
+            }
+            *i += 2;
+            continue;
+        }
+        if c == delim {
+            *i += 1;
+            return true;
+        }
+        *i += 1;
+    }
+    false
+}
+
+/// 保守判断 sed 脚本只做读/替换输出，不含 w/W/e/r/R（写文件/执行命令/读文件）。
+fn sed_script_safe(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n
+            && (chars[i].is_whitespace()
+                || matches!(chars[i], ';' | '{' | '}' | ','))
+        {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        if chars[i] == '#' {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 地址部分（0-2 个），随后可选 !
+        loop {
+            while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+            if i >= n {
+                return false;
+            }
+            let c = chars[i];
+            if c.is_ascii_digit() {
+                while i < n && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < n && chars[i] == '~' {
+                    i += 1;
+                    while i < n && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            } else if c == '$' {
+                i += 1;
+            } else if c == '/' {
+                i += 1;
+                if !sed_skip_delimited(&chars, &mut i, '/') {
+                    return false;
+                }
+            } else if c == '\\' {
+                if i + 1 >= n {
+                    return false;
+                }
+                let delim = chars[i + 1];
+                i += 2;
+                if !sed_skip_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+            } else if c == '+' {
+                i += 1;
+                while i < n && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+            while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+                i += 1;
+            }
+            if i < n && chars[i] == ',' {
+                i += 1;
+                continue;
+            }
+            if i < n && chars[i] == '!' {
+                i += 1;
+                while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+                    i += 1;
+                }
+            }
+            break;
+        }
+        if i >= n {
+            return false;
+        }
+        let cmd = chars[i];
+        match cmd {
+            'w' | 'W' | 'e' | 'r' | 'R' => return false,
+            '{' | '}' => {
+                i += 1;
+            }
+            's' | 'y' => {
+                i += 1;
+                if i >= n {
+                    return false;
+                }
+                let delim = chars[i];
+                if delim == '\\' || delim.is_whitespace() {
+                    return false;
+                }
+                i += 1;
+                if !sed_skip_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+                if !sed_skip_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+                if cmd == 's' {
+                    while i < n {
+                        let f = chars[i];
+                        if f.is_whitespace() || matches!(f, ';' | '}' | '#') {
+                            break;
+                        }
+                        if !matches!(f, 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9') {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            'a' | 'i' | 'c' => {
+                i += 1;
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ':' | 'b' | 't' | 'T' => {
+                i += 1;
+                while i < n
+                    && !chars[i].is_whitespace()
+                    && !matches!(chars[i], ';' | '}' | '#')
+                {
+                    i += 1;
+                }
+            }
+            'p' | 'P' | 'd' | 'D' | 'n' | 'N' | 'g' | 'G' | 'h' | 'H' | 'x' | '=' | 'l'
+            | 'L' | 'q' | 'Q' | 'z' | 'F' => {
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn sed_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "sed" {
+        return false;
+    }
+    let mut explicit_scripts: Vec<String> = Vec::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut saw_help_or_version = false;
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            let (name, inline_val) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (a.as_str(), None),
+            };
+            match name {
+                "--in-place" | "--file" => return false,
+                "--expression" => {
+                    if let Some(v) = inline_val {
+                        explicit_scripts.push(v);
+                    } else {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                        explicit_scripts.push(argv[i].clone());
+                    }
+                }
+                "--line-length" => {
+                    if inline_val.is_none() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                    }
+                }
+                "--quiet" | "--silent" | "--regexp-extended" | "--separate" | "--unbuffered"
+                | "--null-data" | "--posix" | "--debug" | "--sandbox" | "--follow-symlinks"
+                | "--help" | "--version" => {
+                    if name == "--help" || name == "--version" {
+                        saw_help_or_version = true;
+                    }
+                    if inline_val.is_some() && name != "--help" && name != "--version" {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0usize;
+            while j < chars.len() {
+                match chars[j] {
+                    'i' | 'f' => return false,
+                    'n' | 'E' | 'r' | 's' | 'u' | 'z' => {
+                        j += 1;
+                    }
+                    'e' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if rest.is_empty() {
+                            i += 1;
+                            if i >= argv.len() {
+                                return false;
+                            }
+                            explicit_scripts.push(argv[i].clone());
+                        } else {
+                            explicit_scripts.push(rest);
+                        }
+                        break;
+                    }
+                    'l' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if !rest.is_empty() {
+                            if !rest.chars().all(|c| c.is_ascii_digit()) {
+                                return false;
+                            }
+                        } else if i + 1 < argv.len()
+                            && !argv[i + 1].is_empty()
+                            && argv[i + 1].chars().all(|c| c.is_ascii_digit())
+                        {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(a.clone());
+        i += 1;
+    }
+    let scripts: Vec<String> = if !explicit_scripts.is_empty() {
+        explicit_scripts
+    } else if let Some(first) = positionals.first() {
+        vec![first.clone()]
+    } else if saw_help_or_version {
+        return true;
+    } else {
+        return false;
+    };
+    scripts.iter().all(|sc| sed_script_safe(sc))
+}
+
+fn awk_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "awk" {
+        return false;
+    }
+    let mut positionals: Vec<String> = Vec::new();
+    let mut saw_help_or_version = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            while i < argv.len() {
+                positionals.push(argv[i].clone());
+                i += 1;
+            }
+            break;
+        }
+        if a.starts_with("--") {
+            let (name, inline_val) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (a.as_str(), None),
+            };
+            match name {
+                "--file" => return false,
+                "--field-separator" | "--assign" => {
+                    if inline_val.is_none() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                    }
+                }
+                "--version" | "--help" => {
+                    saw_help_or_version = true;
+                }
+                "--characters-as-bytes" | "--sandbox" | "--posix" | "--traditional" => {
+                    if inline_val.is_some() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            match chars[0] {
+                'F' | 'v' => {
+                    let rest: String = chars[1..].iter().collect();
+                    if rest.is_empty() {
+                        i += 1;
+                        if i >= argv.len() {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(a.clone());
+        i += 1;
+    }
+    if positionals.is_empty() {
+        return saw_help_or_version;
+    }
+    let program = positionals[0].as_str();
+    const FORBIDDEN: &[&str] = &[
+        "system", "getline", "|", ">", "close", "@load", "@include", "fflush",
+    ];
+    !FORBIDDEN.iter().any(|f| program.contains(f))
+}
+
+fn brew_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "brew" {
+        return false;
+    }
+    if argv.len() < 2 {
+        return false;
+    }
+    matches!(
+        argv[1].as_str(),
+        "info" | "list" | "search" | "outdated" | "deps" | "config" | "--prefix" | "--version"
+    )
+}
+
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+fn systemctl_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "systemctl" {
+        return false;
+    }
+    let mut subcommand: Option<&str> = None;
+    let mut saw_help_or_version = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--no-pager" {
+            i += 1;
+            continue;
+        }
+        if a == "--version" || a == "--help" || a == "-h" {
+            saw_help_or_version = true;
+            i += 1;
+            continue;
+        }
+        if a == "-n" || a == "--lines" {
+            i += 1;
+            if i >= argv.len() || !all_digits(&argv[i]) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--lines=") {
+            if !all_digits(v) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with("-n") && a.len() > 2 {
+            if !all_digits(&a[2..]) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return false;
+        }
+        if subcommand.is_none() {
+            subcommand = Some(a.as_str());
+        }
+        i += 1;
+    }
+    match subcommand {
+        Some(sub) => matches!(
+            sub,
+            "is-active"
+                | "is-enabled"
+                | "status"
+                | "show"
+                | "cat"
+                | "list-units"
+                | "list-unit-files"
+                | "list-timers"
+        ),
+        None => saw_help_or_version,
+    }
+}
+
+fn ss_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "ss" {
+        return false;
+    }
+    for a in &argv[1..] {
+        if !a.starts_with('-') || a.len() < 2 {
+            return false;
+        }
+        for ch in a[1..].chars() {
+            if !matches!(ch, 't' | 'n' | 'l' | 'p' | 'a' | 'u' | '4' | '6') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn rm_tmp_allowed(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "rm" {
+        return false;
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    let mut end_opts = false;
+    for a in &argv[1..] {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            if matches!(
+                a.as_str(),
+                "--force"
+                    | "--recursive"
+                    | "--verbose"
+                    | "--dir"
+                    | "--interactive"
+                    | "--interactive=once"
+                    | "--interactive=always"
+                    | "--interactive=never"
+                    | "--one-file-system"
+                    | "--preserve-root"
+            ) {
+                continue;
+            }
+            return false;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a[1..]
+                .chars()
+                .all(|c| matches!(c, 'f' | 'R' | 'r' | 'v' | 'd' | 'i' | 'I'))
+            {
+                continue;
+            }
+            return false;
+        }
+        targets.push(a.as_str());
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    let prefixes = ["/tmp/", "/private/tmp/", "/var/folders/"];
+    for t in targets {
+        if t.is_empty()
+            || t.chars().any(|c| {
+                matches!(
+                    c,
+                    '*' | '?' | '[' | ']' | '$' | '`' | '\\' | '{' | '}' | '\n' | '\r'
+                )
+            })
+        {
+            return false;
+        }
+        let Some(prefix) = prefixes.iter().find(|p| t.starts_with(*p)) else {
+            return false;
+        };
+        let rest = &t[prefix.len()..];
+        if rest.is_empty() || rest.chars().all(|c| c == '/') {
+            return false;
+        }
+        if t.split('/').any(|c| c == ".." || c == ".") {
+            return false;
+        }
+        if is_sensitive_path(t).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn mkdir_allowed(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "mkdir" {
+        return false;
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    let mut end_opts = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a.starts_with("--") {
+                let (name, inline_val) = match a.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (a.as_str(), None),
+                };
+                match name {
+                    "--parents" | "--verbose" => {
+                        if inline_val.is_some() {
+                            return false;
+                        }
+                    }
+                    "--mode" | "--context" => {
+                        if inline_val.is_none() {
+                            i += 1;
+                            if i >= argv.len() {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+                i += 1;
+                continue;
+            }
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0usize;
+            while j < chars.len() {
+                match chars[j] {
+                    'p' | 'v' => j += 1,
+                    'm' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if rest.is_empty() {
+                            i += 1;
+                            if i >= argv.len() {
+                                return false;
+                            }
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        targets.push(a);
+        i += 1;
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    for t in targets {
+        let norm = normalize_home(t);
+        if norm.is_empty()
+            || norm.chars().any(|c| {
+                matches!(
+                    c,
+                    '*' | '?' | '[' | ']' | '$' | '`' | '\\' | '\n' | '\r'
+                )
+            })
+        {
+            return false;
+        }
+        if norm.split('/').any(|c| c == "..") {
+            return false;
+        }
+        if is_sensitive_path(&norm).is_some() {
+            return false;
+        }
+        let allowed = if norm.starts_with('/') {
+            ["/tmp/", "/private/tmp/"].iter().any(|p| {
+                norm.starts_with(p)
+                    && !norm[p.len()..].is_empty()
+                    && !norm[p.len()..].chars().all(|c| c == '/')
+            })
+        } else if norm.starts_with('~') {
+            ["~/orca/", "~/.orca/"].iter().any(|p| {
+                norm.starts_with(p)
+                    && !norm[p.len()..].is_empty()
+                    && !norm[p.len()..].chars().all(|c| c == '/')
+            })
+        } else {
+            norm != "." && norm != "./"
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+fn orca_allowed(argv: &[String]) -> bool {
+    !argv.is_empty() && command_basename(&argv[0]) == "orca"
+}
+
+fn git_commit_args_safe(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            return true;
+        }
+        if a.starts_with("--") {
+            let (name, has_eq) = match a.split_once('=') {
+                Some((n, _)) => (n, true),
+                None => (a.as_str(), false),
+            };
+            match name {
+                "--message" | "--author" | "--date" | "--cleanup" | "--trailer" | "--fixup"
+                | "--squash" | "--reuse-message" | "--reedit-message" => {
+                    if !has_eq {
+                        if i + 1 >= args.len() {
+                            return false;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                "--file" | "--template" | "--pathspec-from-file" => return false,
+                "--all" | "--amend" | "--no-edit" | "--edit" | "--quiet" | "--verbose"
+                | "--signoff" | "--no-signoff" | "--no-verify" | "--verify" | "--allow-empty"
+                | "--allow-empty-message" | "--no-gpg-sign" | "--reset-author" | "--no-status"
+                | "--status" | "--short" | "--porcelain" | "--no-post-rewrite" | "--dry-run"
+                | "--include" | "--only" | "--help" => {
+                    if has_eq {
+                        return false;
+                    }
+                    i += 1;
+                }
+                _ => return false,
+            }
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0usize;
+            while j < chars.len() {
+                match chars[j] {
+                    'a' | 'q' | 'v' | 's' | 'e' | 'n' => j += 1,
+                    'm' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        if rest.is_empty() {
+                            if i + 1 >= args.len() {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        break;
+                    }
+                    'F' | 't' | 'C' | 'c' | 'S' => return false,
+                    _ => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn git_local_write(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "git" {
+        return false;
+    }
+    let mut i = 1usize;
+    loop {
+        if i >= argv.len() {
+            return false;
+        }
+        match git_global_skip(argv, &mut i) {
+            Some(true) => continue,
+            Some(false) => break,
+            None => return false,
+        }
+    }
+    if i >= argv.len() {
+        return false;
+    }
+    let sub = argv[i].as_str();
+    let args = &argv[i + 1..];
+    match sub {
+        "add" => true,
+        "commit" => git_commit_args_safe(args),
+        _ => false,
+    }
+}
+
+fn sql_statement_readonly(stmt: &str) -> bool {
+    let s = stmt.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    let starts_kw = |kw: &str| -> bool {
+        if let Some(rest) = lower.strip_prefix(kw) {
+            rest.is_empty()
+                || !rest
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .unwrap_or(false)
+        } else {
+            false
+        }
+    };
+    if starts_kw("select") {
+        true
+    } else if starts_kw("pragma") {
+        !s.contains('=')
+    } else {
+        false
+    }
+}
+
+fn sqlite3_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "sqlite3" {
+        return false;
+    }
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            while i < argv.len() {
+                positionals.push(argv[i].clone());
+                i += 1;
+            }
+            break;
+        }
+        if a.starts_with('-') {
+            match a.as_str() {
+                "-readonly"
+                | "--readonly"
+                | "-header"
+                | "-noheader"
+                | "-column"
+                | "-csv"
+                | "-line"
+                | "-list"
+                | "-json"
+                | "-markdown"
+                | "-table"
+                | "-quote"
+                | "-batch"
+                | "-bail"
+                | "-echo"
+                | "-interactive" => {
+                    i += 1;
+                    continue;
+                }
+                "-separator" | "-nullvalue" | "-newline" => {
+                    i += 1;
+                    if i >= argv.len() {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                "-cmd" | "-init" => return false,
+                _ => {
+                    if let Some((k, _)) = a.split_once('=') {
+                        if matches!(k, "-separator" | "-nullvalue" | "-newline") {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        positionals.push(a.clone());
+        i += 1;
+    }
+    if positionals.len() < 2 {
+        return false;
+    }
+    let sql = positionals[1..].join(" ");
+    if sql.trim().is_empty() {
+        return false;
+    }
+    let lower = sql.to_ascii_lowercase();
+    for bad in [
+        ".backup", ".restore", ".shell", ".system", ".load", ".output", ".once", ".read",
+        ".import", ".open", ".save", ".cd",
+    ] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    for line in sql.lines() {
+        if line.trim_start().starts_with('.') {
+            return false;
+        }
+    }
+    sql.split(';').all(sql_statement_readonly)
+}
+
+fn sips_readonly(argv: &[String]) -> bool {
+    if argv.is_empty() || command_basename(&argv[0]) != "sips" {
+        return false;
+    }
+    let mut saw_get = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            break;
+        }
+        if a == "-g" || a == "--getProperty" {
+            i += 1;
+            if i >= argv.len() {
+                return false;
+            }
+            saw_get = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with("-g") && a.len() > 2 {
+            saw_get = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return false;
+        }
+        i += 1;
+    }
+    saw_get
+}
+
+fn defaults_read_only(argv: &[String]) -> bool {
+    argv.len() >= 3 && command_basename(&argv[0]) == "defaults" && argv[1] == "read"
+}
+
 fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -826,7 +1927,12 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-fn find_exec_deny(seg: &Segment, cwd: &Path, disabled: &[String]) -> Option<(String, String)> {
+fn find_exec_deny(
+    seg: &Segment,
+    cwd: &Path,
+    policy: &Policy,
+    depth: usize,
+) -> Option<(String, String)> {
     let argv = &seg.argv;
     let mut i = 1;
     while i < argv.len() {
@@ -842,7 +1948,7 @@ fn find_exec_deny(seg: &Segment, cwd: &Path, disabled: &[String]) -> Option<(Str
                 let quoted: Vec<String> = sub.iter().map(|x| shell_quote(x)).collect();
                 let parsed = crate::lexer::parse(&quoted.join(" "));
                 for sub_seg in &parsed.segments {
-                    if let Some(hit) = segment_deny_inner(sub_seg, cwd, disabled) {
+                    if let Some(hit) = segment_deny_inner(sub_seg, cwd, policy, depth) {
                         return Some(hit);
                     }
                 }
@@ -857,16 +1963,19 @@ pub fn segment_deny(
     seg: &Segment,
     _parsed: &ParsedCommand,
     cwd: &Path,
-    disabled: &[String],
+    policy: &Policy,
+    depth: usize,
 ) -> Option<(String, String)> {
-    segment_deny_inner(seg, cwd, disabled)
+    segment_deny_inner(seg, cwd, policy, depth)
 }
 
 fn segment_deny_inner(
     seg: &Segment,
     cwd: &Path,
-    disabled: &[String],
+    policy: &Policy,
+    depth: usize,
 ) -> Option<(String, String)> {
+    let disabled = &policy.deny.disabled;
     if enabled(disabled, "deny.rm_rf_root")
         || enabled(disabled, "deny.rm_rf_home")
         || enabled(disabled, "deny.rm_rf_dot")
@@ -879,8 +1988,22 @@ fn segment_deny_inner(
     }
     // `find ... -exec rm -rf / ...` 之类：把 -exec 后的子命令按普通段再判一次 deny。
     if !seg.argv.is_empty() && command_basename(&seg.argv[0]) == "find" {
-        if let Some(hit) = find_exec_deny(seg, cwd, disabled) {
+        if let Some(hit) = find_exec_deny(seg, cwd, policy, depth) {
             return Some(hit);
+        }
+    }
+    // ssh 远端命令递归判定：远端命中 deny → 本段 deny.ssh_remote（优先于 allow）。
+    if enabled(disabled, "deny.ssh_remote")
+        && !seg.argv.is_empty()
+        && command_basename(&seg.argv[0]) == "ssh"
+    {
+        if let SshEval::Deny(remote_rule, remote_reason) =
+            ssh_remote_eval(seg, cwd, policy, depth)
+        {
+            return Some((
+                "deny.ssh_remote".to_string(),
+                format!("远端命令命中 {}: {}", remote_rule, remote_reason),
+            ));
         }
     }
     if enabled(disabled, "deny.dd_dev") {
@@ -1211,7 +2334,13 @@ fn git_readonly(argv: &[String]) -> Option<&'static str> {
     }
 }
 
-pub fn segment_allow(seg: &Segment, disabled: &[String]) -> Option<(String, String)> {
+pub fn segment_allow(
+    seg: &Segment,
+    cwd: &Path,
+    policy: &Policy,
+    depth: usize,
+) -> Option<(String, String)> {
+    let disabled = &policy.allow.disabled;
     // sudo / doas 提权后不自动放行
     if seg.wrappers.iter().any(|w| w == "sudo" || w == "doas") {
         return None;
@@ -1256,6 +2385,16 @@ pub fn segment_allow(seg: &Segment, disabled: &[String]) -> Option<(String, Stri
     }
     let base = command_basename(cmd);
 
+    if base == "orca" {
+        if enabled(disabled, "allow.orca") && orca_allowed(argv) {
+            return Some((
+                "allow.orca".to_string(),
+                "orca CLI 命令放行".to_string(),
+            ));
+        }
+        return None;
+    }
+
     if base == "cd" || base == "pushd" || base == "popd" {
         if base == "cd" && enabled(disabled, "allow.cd") {
             return Some(("allow.cd".to_string(), "切换目录，无副作用".to_string()));
@@ -1270,6 +2409,91 @@ pub fn segment_allow(seg: &Segment, disabled: &[String]) -> Option<(String, Stri
                 "git 只读子命令，无副作用".to_string(),
             ));
         }
+    }
+
+    if enabled(disabled, "allow.git_local_write") && git_local_write(argv) {
+        return Some((
+            "allow.git_local_write".to_string(),
+            "git add/commit 本地写入，无远端副作用".to_string(),
+        ));
+    }
+
+    if base == "cargo" {
+        if enabled(disabled, "allow.cargo") && cargo_readonly(argv) {
+            return Some(("allow.cargo".to_string(), "cargo 只读/构建测试子命令".to_string()));
+        }
+        return None;
+    }
+    if base == "sed" {
+        if enabled(disabled, "allow.sed_readonly") && sed_readonly(argv) {
+            return Some(("allow.sed_readonly".to_string(), "sed 只读/替换输出（无 -i/写文件命令）".to_string()));
+        }
+        return None;
+    }
+    if base == "awk" {
+        if enabled(disabled, "allow.awk_readonly") && awk_readonly(argv) {
+            return Some(("allow.awk_readonly".to_string(), "awk 程序不含 system/getline/管道/重定向等".to_string()));
+        }
+        return None;
+    }
+    if base == "brew" {
+        if enabled(disabled, "allow.brew_readonly") && brew_readonly(argv) {
+            return Some(("allow.brew_readonly".to_string(), "brew 只读查询子命令".to_string()));
+        }
+        return None;
+    }
+    if base == "systemctl" {
+        if enabled(disabled, "allow.systemctl_readonly") && systemctl_readonly(argv) {
+            return Some(("allow.systemctl_readonly".to_string(), "systemctl 只读查询子命令".to_string()));
+        }
+        return None;
+    }
+    if base == "ss" {
+        if enabled(disabled, "allow.ss") && ss_readonly(argv) {
+            return Some(("allow.ss".to_string(), "ss 只读查询参数".to_string()));
+        }
+        return None;
+    }
+    if base == "ssh" {
+        if enabled(disabled, "allow.ssh_readonly") {
+            if let SshEval::Allow(remote_rule) = ssh_remote_eval(seg, cwd, policy, depth) {
+                return Some((
+                    "allow.ssh_readonly".to_string(),
+                    format!("ssh 远端只读命令放行（远端规则: {}）", remote_rule),
+                ));
+            }
+        }
+        return None;
+    }
+    if base == "rm" {
+        if enabled(disabled, "allow.rm_tmp") && rm_tmp_allowed(argv) {
+            return Some(("allow.rm_tmp".to_string(), "rm 仅清理 /tmp 等临时目录下的明确路径".to_string()));
+        }
+        return None;
+    }
+    if base == "mkdir" {
+        if enabled(disabled, "allow.mkdir") && mkdir_allowed(argv) {
+            return Some(("allow.mkdir".to_string(), "mkdir 目标为相对路径或安全临时/项目目录".to_string()));
+        }
+        return None;
+    }
+    if base == "sqlite3" {
+        if enabled(disabled, "allow.sqlite3_readonly") && sqlite3_readonly(argv) {
+            return Some(("allow.sqlite3_readonly".to_string(), "sqlite3 只读 select/PRAGMA 查询".to_string()));
+        }
+        return None;
+    }
+    if base == "sips" {
+        if enabled(disabled, "allow.sips_readonly") && sips_readonly(argv) {
+            return Some(("allow.sips_readonly".to_string(), "sips -g 只读查询".to_string()));
+        }
+        return None;
+    }
+    if base == "defaults" {
+        if enabled(disabled, "allow.defaults_read") && defaults_read_only(argv) {
+            return Some(("allow.defaults_read".to_string(), "defaults read 只读查询".to_string()));
+        }
+        return None;
     }
 
     if base == "command" {

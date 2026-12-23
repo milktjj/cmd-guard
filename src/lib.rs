@@ -133,7 +133,7 @@ pub fn evaluate(
                         decision: out.decision,
                         source: Source::Llm,
                         rule: None,
-                        reason: format!("模型复核（{}）: {}", out.decision, out.reason),
+                        reason: format!("模型复核（{}）: {}", out.decision.label_zh(), out.reason),
                         elapsed_ms: elapsed(&start),
                         segments: eval.segments,
                         llm_used: true,
@@ -142,9 +142,9 @@ pub fn evaluate(
                 }
                 Err(e) => {
                     let reason = format!(
-                        "{}；模型复核失败，走默认策略({}): {}",
+                        "{}；模型复核失败，走默认策略（{}）: {}",
                         eval.reason,
-                        policy.default_decision(),
+                        policy.default_decision().label_zh(),
                         crate::audit::mask_sensitive(&e)
                     );
                     return default_verdict(&eval, policy, reason, elapsed(&start), true, &parsed);
@@ -152,9 +152,9 @@ pub fn evaluate(
             },
             None => {
                 let reason = format!(
-                    "{}；模型不可用，走默认策略({})",
+                    "{}；模型不可用，走默认策略（{}）",
                     eval.reason,
-                    policy.default_decision()
+                    policy.default_decision().label_zh()
                 );
                 return default_verdict(&eval, policy, reason, elapsed(&start), false, &parsed);
             }
@@ -166,7 +166,7 @@ pub fn evaluate(
     } else {
         "；走默认策略"
     };
-    let reason = format!("{}{}（{}）", eval.reason, suffix, policy.default_decision());
+    let reason = format!("{}{}（{}）", eval.reason, suffix, policy.default_decision().label_zh());
     default_verdict(&eval, policy, reason, elapsed(&start), false, &parsed)
 }
 
