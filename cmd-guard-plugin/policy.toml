@@ -7,9 +7,10 @@
 # 修改后运行 `cmd-guard lint` 检查合法性与 allow/deny 冲突。
 
 [defaults]
-# 规则未决且模型不可用 / 失败时的默认结论。只能是 "ask"（默认）或 "deny"；
-# 写成其它值（包括 "allow"）会被 lint 报错，运行时 fail-safe 为 ask。
-decision = "ask"
+# 规则未决、解析失败、模型不可用/失败/超时/离线时的默认结论。
+# 合法值："allow"（默认，仅对 OS 危害 deny、隐私泄露 ask，其余放行）/ "ask" / "deny"。
+# 注意：策略加载失败、畸形 hook 事件、规则内部异常仍固定 fail-safe 为 ask。
+decision = "allow"
 
 # 规则未决时是否调用小模型复核（默认 true）。
 # 若 [llm].base_url 为空，则不会发请求，直接走默认策略。
@@ -19,8 +20,8 @@ llm_review = true
 # tool_name != "Bash" 时不输出任何 decision，让 Claude Code 正常权限流程接管。
 bash_only = true
 
-# 当前工作目录位于 git 项目内（向上查找 .git 目录/文件）时，非 deny 操作默认放行
-# （规则 id allow.git_project，命中后不再调用小模型；parse_failed 仍 fail-safe 为 ask/deny）。
+# 当前工作目录位于 git 项目内（向上查找 .git 目录/文件）时，非 deny/ask 操作默认放行
+# （规则 id allow.git_project，命中后不再调用小模型；隐私泄露 ask.privacy_leak 优先于本规则）。
 # 设为 false 可恢复「仅白名单规则放行」。可单独在 [allow].disabled 中禁用 allow.git_project。
 allow_in_git_project = true
 
@@ -48,7 +49,7 @@ disabled = []
 # 小模型复核接口。本地 15721 是 CC Switch 聚合网关，实测为 Anthropic 风格
 # （POST /v1/messages，仅需 anthropic-version 头，不需要 API key）。
 # 如需 OpenAI 兼容接口：api_style = "openai"，base_url 指向对应 /v1。
-# 设为空字符串 "" 即关闭模型调用（直接走默认策略）。
+# 设为空字符串 "" 即关闭模型调用（直接走默认策略，默认 allow）。
 base_url = "http://127.0.0.1:15721/v1"
 model = "deepseek-v4.1-flash-eco-1214"
 # API key 只从环境变量读取，禁止把密钥写进本文件。
@@ -56,7 +57,7 @@ model = "deepseek-v4.1-flash-eco-1214"
 # 如网关需要鉴权，改成环境变量名（例如 "CMD_GUARD_LLM_API_KEY"）并在环境里设置。
 api_key_env = ""
 # 超时（毫秒）；关闭 thinking 后模型实测 0.6–0.8s，5000ms 留足余量。
-# 超时/异常/非法输出一律走 defaults.decision，绝不放行。
+# 超时/异常/非法输出一律走 defaults.decision（默认 allow）。
 timeout_ms = 5000
 # "openai" 或 "anthropic"
 api_style = "anthropic"
