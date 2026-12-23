@@ -88,6 +88,35 @@ impl Default for LlmConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct GuardianConfig {
+    /// 是否启用 Guardian 审核（层 B）。需同时满足 `defaults.llm_review = true`、
+    /// `guardian.enabled = true` 且 `[llm].base_url` 非空才会调用模型；
+    /// 否则直接走 `defaults.decision`。设为 false 可在保留旧 policy 字段的同时关闭 Guardian。
+    pub enabled: bool,
+    /// 覆盖内置的 Security Policy 一节（空字符串 = 使用贴合本机的内置默认策略）。
+    pub security_policy: String,
+    /// 受信任目的地主机列表（用户配置的 provider、localhost 等）。
+    pub trusted_hosts: Vec<String>,
+    /// `p_deny` 概率阈值（万分比，默认 9000 即 0.90）。
+    pub deny_threshold_basis_points: u32,
+    /// Guardian user prompt（证据 + 命令）总字符上限，超出截断并标注 `<guardian_truncated/>`。
+    pub max_prompt_chars: usize,
+}
+
+impl Default for GuardianConfig {
+    fn default() -> Self {
+        GuardianConfig {
+            enabled: true,
+            security_policy: String::new(),
+            trusted_hosts: crate::guardian::default_trusted_hosts(),
+            deny_threshold_basis_points: 9000,
+            max_prompt_chars: 16000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuditConfig {
     /// 审计日志目录；为空则用 `~/.orca/cmd-guard`。
     pub dir: String,
@@ -110,6 +139,7 @@ pub struct Policy {
     pub deny: RuleSection,
     pub allow: RuleSection,
     pub llm: LlmConfig,
+    pub guardian: GuardianConfig,
     pub audit: AuditConfig,
 }
 
@@ -252,14 +282,25 @@ pub struct SegmentVerdict {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewSignal {
+    pub rule: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleEvaluation {
-    /// None 表示规则层未决（交给模型或默认策略）。
+    /// `Some(Deny)` 表示确定性硬 deny（灾难性 OS 破坏/自定义 deny）；
+    /// `Some(Allow)` 表示快速 allow（命中已批准前缀且无复核信号）；
+    /// `None` 表示进入 Guardian（或默认策略）。
     pub decision: Option<Decision>,
     pub rule: Option<String>,
     pub reason: String,
     pub segments: Vec<SegmentVerdict>,
-    /// 词法解析出现错误（上层必须 fail-safe，不允许 allow）。
+    /// 词法解析出现错误（上层不得快速 allow）。
     pub parse_failed: bool,
+    /// 命中但需 Guardian 分级的复核信号（不再一票否决）。
+    #[serde(default)]
+    pub signals: Vec<ReviewSignal>,
 }
 
 fn custom_deny_hit(patterns: &CompiledPatterns, text: &str) -> Option<(String, String)> {
@@ -280,7 +321,7 @@ fn custom_allow_hit(patterns: &CompiledPatterns, text: &str) -> Option<(String, 
     None
 }
 
-/// 规则层判定。返回 Err 仅当 policy 自定义规则非法（调用方 fail-safe）。
+/// 规则层判定（层 A 确定性预过滤）。返回 Err 仅当 policy 自定义规则非法（调用方 fail-safe）。
 pub fn evaluate_rules(
     parsed: &ParsedCommand,
     policy: &Policy,
@@ -311,7 +352,8 @@ pub(crate) fn evaluate_rules_inner(
         })
         .collect();
 
-    // 1) 全局 deny：整串级别规则（fork bomb、管道执行、token 外发等）与自定义 deny 全文匹配。
+    // 1) 确定性硬 deny：仅灾难性/不可逆 OS 破坏、持久安全削弱写入、攻击工具等硬规则，
+    //    以及 policy.toml 自定义 deny。
     if let Some((rule, reason)) = bash::global_deny(parsed, cwd, &policy.deny.disabled) {
         return Ok(RuleEvaluation {
             decision: Some(Decision::Deny),
@@ -319,6 +361,7 @@ pub(crate) fn evaluate_rules_inner(
             reason,
             segments: seg_verdicts,
             parse_failed,
+            signals: Vec::new(),
         });
     }
     if let Some((rule, reason)) = custom_deny_hit(&patterns, &parsed.scan_raw) {
@@ -328,10 +371,9 @@ pub(crate) fn evaluate_rules_inner(
             reason,
             segments: seg_verdicts,
             parse_failed,
+            signals: Vec::new(),
         });
     }
-
-    // 2) 逐段 deny（一票否决）；同时给其它段标注 allow/未决便于排查。
     let mut deny_hit: Option<(usize, String, String)> = None;
     for (i, seg) in parsed.segments.iter().enumerate() {
         let hit = bash::segment_deny(seg, parsed, cwd, policy, depth)
@@ -339,20 +381,10 @@ pub(crate) fn evaluate_rules_inner(
         if let Some((rule, reason)) = hit {
             seg_verdicts[i].decision = Some(Decision::Deny);
             seg_verdicts[i].rule = Some(rule.clone());
-            seg_verdicts[i].reason = reason.clone();
+            seg_verdicts[i].reason.clone_from(&reason);
             if deny_hit.is_none() {
                 deny_hit = Some((i, rule, reason));
             }
-            continue;
-        }
-        if let Some((rule, reason)) = custom_allow_hit(&patterns, &seg.raw)
-            .or_else(|| bash::segment_allow(seg, cwd, policy, depth))
-        {
-            seg_verdicts[i].decision = Some(Decision::Allow);
-            seg_verdicts[i].rule = Some(rule);
-            seg_verdicts[i].reason = reason;
-        } else {
-            seg_verdicts[i].reason = "规则未覆盖该段".to_string();
         }
     }
     if let Some((_idx, rule, reason)) = deny_hit {
@@ -362,54 +394,85 @@ pub(crate) fn evaluate_rules_inner(
             reason,
             segments: seg_verdicts,
             parse_failed,
+            signals: Vec::new(),
         });
     }
 
-    // 2.5) token 外发（整串级别，需结合网络工具与密钥/敏感数据；放在敏感写入等逐段 deny 之后）
-    if let Some((rule, reason)) = bash::global_token_exfil(parsed, &policy.deny.disabled) {
-        for v in seg_verdicts.iter_mut() {
-            if v.decision.is_none() {
-                v.reason = "命中 token 外发规则".to_string();
-            }
+    // 1.5) 收集复核信号：这些不再一票否决，而是跳过快速 allow 交给 Guardian 按证据分级。
+    let mut signals: Vec<ReviewSignal> = Vec::new();
+    let push_signal = |rule: String, reason: String, signals: &mut Vec<ReviewSignal>| {
+        if !signals.iter().any(|s| s.rule == rule && s.reason == reason) {
+            signals.push(ReviewSignal { rule, reason });
         }
-        return Ok(RuleEvaluation {
-            decision: Some(Decision::Deny),
-            rule: Some(rule),
-            reason,
-            segments: seg_verdicts,
-            parse_failed,
-        });
+    };
+    if !policy.deny.disabled.iter().any(|d| d == "deny.token_exfil") {
+        if let Some(reason) = bash::detect_token_exfil(parsed) {
+            push_signal(
+                "deny.token_exfil".to_string(),
+                format!("疑似 token 外发（复核信号）: {}", reason),
+                &mut signals,
+            );
+        }
     }
-
-    // 2.7) 逐段 Ask（隐私泄露 / 脚本高置信度 OS 危害 / 系统关键路径写入）。
-    // 必须位于 git_project 与所有 allow 规则之前：git 项目里读取凭据也必须询问。
-    let mut ask_hit: Option<(usize, String, String)> = None;
+    let mut seg_signal_rules: Vec<Vec<ReviewSignal>> = vec![Vec::new(); parsed.segments.len()];
     for (i, seg) in parsed.segments.iter().enumerate() {
-        // 即使前面 allow 规则候选命中，也必须再跑 Ask 规则（隐私泄露优先于所有 allow）。
-        if let Some((rule, reason)) = bash::segment_ask(seg, cwd, policy) {
-            seg_verdicts[i].decision = Some(Decision::Ask);
-            seg_verdicts[i].rule = Some(rule.clone());
-            seg_verdicts[i].reason = reason.clone();
-            if ask_hit.is_none() {
-                ask_hit = Some((i, rule, reason));
-            }
+        for (rule, reason) in bash::segment_signals(seg, cwd, policy) {
+            push_signal(rule.clone(), reason.clone(), &mut signals);
+            seg_signal_rules[i].push(ReviewSignal { rule, reason });
         }
     }
-    if let Some((_idx, rule, reason)) = ask_hit {
+
+    // 2) 已批准前缀 / allow 规则候选（本地写入、只读、脚本执行、git_project 等）。
+    let seg_allow_hits: Vec<Option<(String, String)>> = parsed
+        .segments
+        .iter()
+        .map(|seg| {
+            custom_allow_hit(&patterns, &seg.raw)
+                .or_else(|| bash::segment_allow(seg, cwd, policy, depth))
+        })
+        .collect();
+
+    // 填充分段结论：有信号的段标记信号，其余段标 allow 候选（仅用于展示/排查）。
+    for i in 0..seg_verdicts.len() {
+        if let Some(sig) = seg_signal_rules[i].first() {
+            seg_verdicts[i].decision = None;
+            seg_verdicts[i].rule = Some(sig.rule.clone());
+            seg_verdicts[i].reason.clone_from(&sig.reason);
+        } else if let Some((rule, reason)) = &seg_allow_hits[i] {
+            seg_verdicts[i].decision = Some(Decision::Allow);
+            seg_verdicts[i].rule = Some(rule.clone());
+            seg_verdicts[i].reason.clone_from(reason);
+        } else {
+            seg_verdicts[i].reason = "规则未覆盖该段".to_string();
+        }
+    }
+
+    // 3) 有复核信号 → 不快速 allow，进入 Guardian。
+    if !signals.is_empty() {
+        let rules: Vec<String> = signals.iter().map(|s| s.rule.clone()).collect();
+        let detail = signals
+            .iter()
+            .map(|s| format!("{}: {}", s.rule, s.reason))
+            .collect::<Vec<_>>()
+            .join("；");
         return Ok(RuleEvaluation {
-            decision: Some(Decision::Ask),
-            rule: Some(rule),
-            reason,
+            decision: None,
+            rule: None,
+            reason: format!(
+                "命中复核信号 [{}]（需 Guardian 分级）: {}",
+                rules.join(","),
+                truncate_for_reason(&detail, 240)
+            ),
             segments: seg_verdicts,
             parse_failed,
+            signals,
         });
     }
 
-    // 3) 解析失败：deny/ask 规则仍生效；无规则结论时交给上层走 LLM/默认策略。
+    // 4) 解析失败：不快速 allow，交给上层走 Guardian/默认策略（deny 规则已生效）。
     if parse_failed {
-        for (i, seg) in parsed.segments.iter().enumerate() {
-            let _ = seg;
-            seg_verdicts[i].reason = "命令解析失败".to_string();
+        for v in seg_verdicts.iter_mut() {
+            v.reason = "命令解析失败".to_string();
         }
         return Ok(RuleEvaluation {
             decision: None,
@@ -417,15 +480,16 @@ pub(crate) fn evaluate_rules_inner(
             reason: format!("命令解析失败（fail-safe）: {}", parsed.errors.join("; ")),
             segments: seg_verdicts,
             parse_failed: true,
+            signals: Vec::new(),
         });
     }
 
-    // 4) 自定义 allow 全文命中：在所有 deny 检查通过后允许整条命令。
+    // 5) 自定义 allow 全文命中：在所有 deny 与复核信号检查通过后允许整条命令。
     if let Some((rule, reason)) = custom_allow_hit(&patterns, &parsed.scan_raw) {
         for v in seg_verdicts.iter_mut() {
             v.decision = Some(Decision::Allow);
             v.rule = Some(rule.clone());
-            v.reason = reason.clone();
+            v.reason.clone_from(&reason);
         }
         return Ok(RuleEvaluation {
             decision: Some(Decision::Allow),
@@ -433,11 +497,11 @@ pub(crate) fn evaluate_rules_inner(
             reason,
             segments: seg_verdicts,
             parse_failed: false,
+            signals: Vec::new(),
         });
     }
 
-    // 4.5) git 项目内默认放行：全局/逐段 deny、token 外发、parse_failed 均已通过后，
-    // 只要 cwd 位于 git 仓库（向上找 .git 目录或文件），非危险命令直接 allow。
+    // 6) git 项目内默认放行（快速 allow 前缀；复核信号已在上方拦截）。
     if policy.defaults.allow_in_git_project
         && !policy
             .allow
@@ -459,28 +523,23 @@ pub(crate) fn evaluate_rules_inner(
             reason: "当前目录位于 git 项目内，非危险操作默认放行".to_string(),
             segments: seg_verdicts,
             parse_failed: false,
+            signals: Vec::new(),
         });
     }
 
-    // 5) 逐段 allow：所有段都 allow 才整体 allow。
+    // 7) 逐段 allow：所有段都有已批准前缀才整体快速 allow。
     let mut all_allowed = !parsed.segments.is_empty();
     let mut allow_rules: Vec<String> = Vec::new();
     let mut allow_reasons: Vec<String> = Vec::new();
     let mut first_undecided: Option<String> = None;
-
     for (i, seg) in parsed.segments.iter().enumerate() {
-        let hit = custom_allow_hit(&patterns, &seg.raw)
-            .or_else(|| bash::segment_allow(seg, cwd, policy, depth));
-        match hit {
+        match &seg_allow_hits[i] {
             Some((rule, reason)) => {
-                seg_verdicts[i].decision = Some(Decision::Allow);
-                seg_verdicts[i].rule = Some(rule.clone());
-                seg_verdicts[i].reason = reason.clone();
-                if !allow_rules.contains(&rule) {
-                    allow_rules.push(rule);
+                if !allow_rules.contains(rule) {
+                    allow_rules.push(rule.clone());
                 }
-                if !allow_reasons.contains(&reason) {
-                    allow_reasons.push(reason);
+                if !allow_reasons.contains(reason) {
+                    allow_reasons.push(reason.clone());
                 }
             }
             None => {
@@ -488,7 +547,6 @@ pub(crate) fn evaluate_rules_inner(
                 if first_undecided.is_none() {
                     first_undecided = Some(seg.raw.clone());
                 }
-                seg_verdicts[i].reason = "规则未覆盖该段".to_string();
             }
         }
     }
@@ -505,11 +563,15 @@ pub(crate) fn evaluate_rules_inner(
             reason: format!("规则层放行：{}", allow_reasons.join("；")),
             segments: seg_verdicts,
             parse_failed: false,
+            signals: Vec::new(),
         });
     }
 
     let reason = match first_undecided {
-        Some(raw) => format!("规则未决（未覆盖或含副作用）: {}", truncate_for_reason(&raw, 120)),
+        Some(raw) => format!(
+            "规则未决（未覆盖或含副作用）: {}",
+            truncate_for_reason(&raw, 120)
+        ),
         None => "规则未决（空命令）".to_string(),
     };
     Ok(RuleEvaluation {
@@ -518,6 +580,7 @@ pub(crate) fn evaluate_rules_inner(
         reason,
         segments: seg_verdicts,
         parse_failed: false,
+        signals: Vec::new(),
     })
 }
 
@@ -587,9 +650,46 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
     // 规则未决、解析失败、模型不可用/失败都会直接放行。
     if policy.defaults.llm_review && policy.llm.base_url.trim().is_empty() {
         report.warnings.push(
-            "defaults.llm_review = true 但 [llm].base_url 为空：规则未决时将直接走默认策略，不调用模型"
+            "defaults.llm_review = true 但 [llm].base_url 为空：规则未决/命中复核信号时将直接走默认策略，不调用 Guardian"
                 .to_string(),
         );
+    }
+    if policy.guardian.enabled && !policy.defaults.llm_review {
+        report.warnings.push(
+            "[guardian].enabled = true 但 defaults.llm_review = false：Guardian 不会调用模型，将直接走默认策略"
+                .to_string(),
+        );
+    }
+    if policy.guardian.deny_threshold_basis_points > 10_000 {
+        report.errors.push(format!(
+            "[guardian].deny_threshold_basis_points = {} 超出范围 0..=10000",
+            policy.guardian.deny_threshold_basis_points
+        ));
+    }
+    if policy.guardian.max_prompt_chars < 1000 || policy.guardian.max_prompt_chars > 200_000 {
+        report.warnings.push(format!(
+            "[guardian].max_prompt_chars = {} 不在推荐范围 1000..200000",
+            policy.guardian.max_prompt_chars
+        ));
+    }
+    if policy.guardian.trusted_hosts.is_empty() {
+        report.errors.push(
+            "[guardian].trusted_hosts 为空：至少配置一个受信任主机（或删除该字段使用默认列表）"
+                .to_string(),
+        );
+    }
+    for h in &policy.guardian.trusted_hosts {
+        let t = h.trim();
+        if t.is_empty() {
+            report
+                .errors
+                .push("[guardian].trusted_hosts 不能包含空主机名".to_string());
+        } else if t.contains("://") || t.contains('/') {
+            report.warnings.push(format!(
+                "[guardian].trusted_hosts 项 `{}` 应该是主机名（不含协议/路径）",
+                h
+            ));
+        }
     }
     if !policy.llm.base_url.trim().is_empty() {
         if !(policy.llm.base_url.starts_with("http://")
@@ -604,9 +704,10 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
             report.errors.push("[llm].model 不能为空".to_string());
         }
         if policy.llm.timeout_ms < 100 || policy.llm.timeout_ms > 60_000 {
-            report
-                .warnings
-                .push(format!("[llm].timeout_ms = {} 不在推荐范围 100..60000", policy.llm.timeout_ms));
+            report.warnings.push(format!(
+                "[llm].timeout_ms = {} 不在推荐范围 100..60000",
+                policy.llm.timeout_ms
+            ));
         }
         if policy.llm.api_style != "openai" && policy.llm.api_style != "anthropic" {
             report.errors.push(format!(
@@ -614,7 +715,8 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
                 policy.llm.api_style
             ));
         }
-        if !policy.llm.api_key_env.trim().is_empty() && std::env::var(&policy.llm.api_key_env).is_err()
+        if !policy.llm.api_key_env.trim().is_empty()
+            && std::env::var(&policy.llm.api_key_env).is_err()
         {
             report.warnings.push(format!(
                 "环境变量 {} 未设置（如果网关不需要鉴权可忽略）",
@@ -660,7 +762,9 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
             report.errors.push(format!("[deny] 规则 id 重复: {}", p.id));
         }
         if let Err(e) = Regex::new(&p.pattern) {
-            report.errors.push(format!("[deny] 规则 `{}` 正则非法: {}", p.id, e));
+            report
+                .errors
+                .push(format!("[deny] 规则 `{}` 正则非法: {}", p.id, e));
         }
         seen_deny.push(&p.id);
     }
@@ -669,10 +773,14 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
             report.errors.push("[allow] 存在空 id 的规则".to_string());
         }
         if seen_allow.contains(&p.id.as_str()) {
-            report.errors.push(format!("[allow] 规则 id 重复: {}", p.id));
+            report
+                .errors
+                .push(format!("[allow] 规则 id 重复: {}", p.id));
         }
         if let Err(e) = Regex::new(&p.pattern) {
-            report.errors.push(format!("[allow] 规则 `{}` 正则非法: {}", p.id, e));
+            report
+                .errors
+                .push(format!("[allow] 规则 `{}` 正则非法: {}", p.id, e));
         }
         seen_allow.push(&p.id);
     }
@@ -749,16 +857,18 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
     // disabled 列表里的未知 id 提示
     for d in &policy.deny.disabled {
         if !builtin_ids.contains(&d.as_str()) && !policy.deny.patterns.iter().any(|p| &p.id == d) {
-            report
-                .warnings
-                .push(format!("[deny].disabled 中的 `{}` 不是已知内置规则或自定义规则", d));
+            report.warnings.push(format!(
+                "[deny].disabled 中的 `{}` 不是已知内置规则或自定义规则",
+                d
+            ));
         }
     }
     for d in &policy.allow.disabled {
         if !builtin_ids.contains(&d.as_str()) && !policy.allow.patterns.iter().any(|p| &p.id == d) {
-            report
-                .warnings
-                .push(format!("[allow].disabled 中的 `{}` 不是已知内置规则或自定义规则", d));
+            report.warnings.push(format!(
+                "[allow].disabled 中的 `{}` 不是已知内置规则或自定义规则",
+                d
+            ));
         }
     }
 
@@ -771,7 +881,11 @@ pub fn lint_policy(policy: &Policy, path: Option<&Path>) -> LintReport {
 
 fn audit_dir_display(policy: &Policy) -> Option<String> {
     if policy.audit.enabled {
-        Some(crate::audit::resolve_audit_dir(policy).display().to_string())
+        Some(
+            crate::audit::resolve_audit_dir(policy)
+                .display()
+                .to_string(),
+        )
     } else {
         None
     }

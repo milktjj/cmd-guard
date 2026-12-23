@@ -3,7 +3,7 @@
 use crate::audit::{self, AuditEntry};
 use crate::decision::{Decision, HookOutput, Source};
 use crate::rules::{self, Policy};
-use crate::{evaluate_with_owner_messages, parse_hook_event, read_owner_messages};
+use crate::{evaluate_with_context, parse_hook_event, EvaluateContext};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -55,14 +55,23 @@ pub fn run(raw_args: Vec<String>) -> i32 {
 }
 
 fn print_help() {
-    println!("cmd-guard {} — Claude Code PreToolUse 本地命令审核器", VERSION);
+    println!(
+        "cmd-guard {} — Claude Code PreToolUse 本地命令审核器",
+        VERSION
+    );
     println!();
     println!("用法:");
     println!("  cmd-guard [hook]                 从 stdin 读 PreToolUse JSON，stdout 输出单行 hookSpecificOutput JSON");
     println!("  cmd-guard test <命令> [--cwd P] [--json] [--llm] [--transcript P] [--owner-message TEXT]");
-    println!("                                   离线测试命令判定（默认不调用模型；--llm 才走模型复核；");
-    println!("                                   --transcript/--owner-message 提供主人最近消息上下文）");
-    println!("  cmd-guard lint [--json]          检查 policy.toml（allow/deny 冲突、正则合法性等）");
+    println!(
+        "                                   离线测试命令判定（默认不调用模型；--llm 才走模型复核；"
+    );
+    println!(
+        "                                   --transcript/--owner-message 提供主人最近消息上下文）"
+    );
+    println!(
+        "  cmd-guard lint [--json]          检查 policy.toml（allow/deny 冲突、正则合法性等）"
+    );
     println!("  cmd-guard stats [--days N] [--dir D] [--json]");
     println!("  cmd-guard last [N] [--dir D] [--json]");
     println!("  cmd-guard help | version");
@@ -83,7 +92,12 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
     // 1) 读取 stdin
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {
-        emit_failsafe(&Policy::default(), "stdin 读取失败", &format!("读取 stdin 失败: {}", e), 0);
+        emit_failsafe(
+            &Policy::default(),
+            "stdin 读取失败",
+            &format!("读取 stdin 失败: {}", e),
+            0,
+        );
         return 0;
     }
 
@@ -99,17 +113,8 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
                 decision.label_zh(),
                 e
             );
-            let mut entry = AuditEntry::new(
-                "",
-                "",
-                "",
-                "",
-                decision,
-                Source::Failsafe,
-                None,
-                &reason,
-                0,
-            );
+            let mut entry =
+                AuditEntry::new("", "", "", "", decision, Source::Failsafe, None, &reason, 0);
             let _ = audit::append_entry(&default_policy, &entry);
             entry.ts = String::new();
             let out = HookOutput::new(decision, reason);
@@ -122,7 +127,12 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
     let event = match parse_hook_event(&input) {
         Ok(ev) => ev,
         Err(e) => {
-            emit_failsafe(&policy, "hook", &format!("事件解析失败（fail-safe）: {}", e), 0);
+            emit_failsafe(
+                &policy,
+                "hook",
+                &format!("事件解析失败（fail-safe）: {}", e),
+                0,
+            );
             return 0;
         }
     };
@@ -139,43 +149,47 @@ fn run_hook(policy_arg: Option<&Path>) -> i32 {
         }
         _ => {
             // tool_name 缺失/为空：畸形事件，fail-safe 为默认结论（ask 或 deny）
-            emit_failsafe(&policy, &tool_name, "hook 事件缺少 tool_name（fail-safe）", 0);
+            emit_failsafe(
+                &policy,
+                &tool_name,
+                "hook 事件缺少 tool_name（fail-safe）",
+                0,
+            );
             return 0;
         }
     }
 
     let Some(command) = event.command.as_deref() else {
-        emit_failsafe(&policy, &tool_name, "hook 事件缺少 tool_input.command（fail-safe）", 0);
+        emit_failsafe(
+            &policy,
+            &tool_name,
+            "hook 事件缺少 tool_input.command（fail-safe）",
+            0,
+        );
         return 0;
     };
 
-    // 5) 判定（若事件带 transcript_path，读取主人最近消息供模型判断是否被明确要求）
-    let owner_messages = event
-        .transcript_path
-        .as_deref()
-        .map(read_owner_messages)
-        .unwrap_or_default();
-    let verdict = evaluate_with_owner_messages(
-        command,
-        &event.cwd,
-        &policy,
-        None,
-        true,
-        &owner_messages,
-    );
+    // 5) 判定（若事件带 transcript_path，读取主人最近消息与助手上下文作为 Guardian 证据）
+    let ctx = EvaluateContext::from_transcript_path(event.transcript_path.as_deref());
+    let verdict = evaluate_with_context(command, &event.cwd, &policy, None, true, &ctx);
 
     // 6) 审计（写失败只 stderr）
     let entry = AuditEntry::new(
         event.cwd.display().to_string(),
         event.session_id.clone(),
-        if tool_name.is_empty() { "Bash".to_string() } else { tool_name.clone() },
+        if tool_name.is_empty() {
+            "Bash".to_string()
+        } else {
+            tool_name.clone()
+        },
         command,
         verdict.decision,
         verdict.source,
         verdict.rule.clone(),
         &verdict.reason,
         verdict.elapsed_ms,
-    );
+    )
+    .with_guardian_assessment(verdict.risk_level, verdict.user_authorization);
     if let Err(e) = audit::append_entry(&policy, &entry) {
         eprintln!("cmd-guard: 审计写入失败（不影响判定）: {}", e);
     }
@@ -277,11 +291,9 @@ fn run_test(args: &[String], policy_arg: Option<&Path>) -> i32 {
         }
     };
 
-    if let Some(tp) = &transcript {
-        owner_messages.extend(read_owner_messages(tp));
-    }
-    let verdict =
-        evaluate_with_owner_messages(&command, &cwd, &policy, None, use_llm, &owner_messages);
+    let mut ctx = EvaluateContext::from_transcript_path(transcript.as_deref());
+    ctx.owner_messages.extend(owner_messages);
+    let verdict = evaluate_with_context(&command, &cwd, &policy, None, use_llm, &ctx);
     if json {
         match serde_json::to_string_pretty(&verdict) {
             Ok(s) => println!("{}", s),
@@ -299,6 +311,18 @@ fn run_test(args: &[String], policy_arg: Option<&Path>) -> i32 {
         println!("理由: {}", verdict.reason);
         println!("调用模型: {}", if verdict.llm_used { "是" } else { "否" });
         println!("耗时: {}ms", verdict.elapsed_ms);
+        if let Some(r) = verdict.risk_level {
+            println!("风险等级: {}（{}）", r.as_str(), r.label_zh());
+        }
+        if let Some(a) = verdict.user_authorization {
+            println!("用户授权: {}（{}）", a.as_str(), a.label_zh());
+        }
+        if !verdict.signals.is_empty() {
+            println!("复核信号:");
+            for s in &verdict.signals {
+                println!("  [{}] {}", s.rule, s.reason);
+            }
+        }
         if !verdict.segments.is_empty() {
             println!("分段:");
             for s in &verdict.segments {
@@ -348,7 +372,10 @@ fn run_lint(args: &[String], policy_arg: Option<&Path>) -> i32 {
                     errors: vec![e],
                     warnings: vec![],
                 };
-                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
             } else {
                 eprintln!("lint 失败: {}", e);
             }
@@ -357,7 +384,10 @@ fn run_lint(args: &[String], policy_arg: Option<&Path>) -> i32 {
     };
     let report = rules::lint_policy(&policy, path.as_deref());
     if json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
     } else {
         match &report.policy_path {
             Some(p) => println!("策略文件: {}", p),
@@ -394,7 +424,10 @@ fn run_lint(args: &[String], policy_arg: Option<&Path>) -> i32 {
 // stats / last
 // ---------------------------------------------------------------------------
 
-fn resolve_dir_for_read(args: &[String], policy_arg: Option<&Path>) -> (PathBuf, Option<String>, Option<u64>, bool) {
+fn resolve_dir_for_read(
+    args: &[String],
+    policy_arg: Option<&Path>,
+) -> (PathBuf, Option<String>, Option<u64>, bool) {
     let mut dir: Option<PathBuf> = None;
     let mut days: Option<u64> = None;
     let mut json = false;
@@ -475,7 +508,7 @@ fn run_stats(args: &[String], policy_arg: Option<&Path>) -> i32 {
             *by_rule.entry(rule).or_insert(0) += 1;
         }
         let ts = entry_str(e, "ts");
-        if ts.len() >= 10 && &ts[..10] == today {
+        if ts.len() >= 10 && ts[..10] == today {
             today_count += 1;
         }
     }
@@ -527,14 +560,17 @@ fn run_last(args: &[String], policy_arg: Option<&Path>) -> i32 {
     let start = entries.len().saturating_sub(n);
     let slice = &entries[start..];
     if json {
-        println!("{}", serde_json::to_string_pretty(slice).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(slice).unwrap_or_default()
+        );
     } else {
         if slice.is_empty() {
             println!("(无审计记录，目录: {})", dir.display());
         } else {
             println!(
-                "{:<24} {:<4} {:<8} {:<26} {}",
-                "时间", "判定", "来源", "规则", "命令"
+                "{:<24} {:<4} {:<8} {:<26} 命令",
+                "时间", "判定", "来源", "规则"
             );
         }
         for e in slice {

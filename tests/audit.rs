@@ -51,7 +51,11 @@ fn append_and_read_roundtrip_with_masking() {
     let path = append_entry(&policy, &entry).expect("append");
     assert!(path.exists());
     let name = path.file_name().unwrap().to_str().unwrap();
-    assert!(name.starts_with("audit-") && name.ends_with(".jsonl"), "{}", name);
+    assert!(
+        name.starts_with("audit-") && name.ends_with(".jsonl"),
+        "{}",
+        name
+    );
 
     let entries = read_entries(&dir);
     assert_eq!(entries.len(), 1);
@@ -65,13 +69,27 @@ fn append_and_read_roundtrip_with_masking() {
     assert_eq!(e["reason"], "token 外发");
     assert_eq!(e["elapsed_ms"], 12);
     let cmd = e["command"].as_str().unwrap();
-    assert!(!cmd.contains("topsecretkey123456"), "command not masked: {}", cmd);
+    assert!(
+        !cmd.contains("topsecretkey123456"),
+        "command not masked: {}",
+        cmd
+    );
     assert!(cmd.contains("***"), "command not masked: {}", cmd);
     let ts = e["ts"].as_str().unwrap();
     assert!(ts.ends_with('Z') && ts.len() >= 20, "ts={}", ts);
 
     // 追加第二条，顺序保持
-    let e2 = AuditEntry::new("/tmp", "s2", "Bash", "ls", Decision::Allow, Source::Rule, Some("allow.readonly".into()), "ok", 1);
+    let e2 = AuditEntry::new(
+        "/tmp",
+        "s2",
+        "Bash",
+        "ls",
+        Decision::Allow,
+        Source::Rule,
+        Some("allow.readonly".into()),
+        "ok",
+        1,
+    );
     append_entry(&policy, &e2).unwrap();
     let entries = read_entries(&dir);
     assert_eq!(entries.len(), 2);
@@ -84,7 +102,17 @@ fn audit_disabled_writes_nothing() {
     let mut policy = Policy::default();
     policy.audit.dir = dir.display().to_string();
     policy.audit.enabled = false;
-    let entry = AuditEntry::new("/tmp", "s", "Bash", "ls", Decision::Allow, Source::Rule, None, "ok", 0);
+    let entry = AuditEntry::new(
+        "/tmp",
+        "s",
+        "Bash",
+        "ls",
+        Decision::Allow,
+        Source::Rule,
+        None,
+        "ok",
+        0,
+    );
     let p = append_entry(&policy, &entry).expect("disabled is ok");
     assert!(p.as_os_str().is_empty());
     assert!(read_entries(&dir).is_empty());
@@ -103,7 +131,17 @@ fn write_failure_returns_error_not_panic() {
     common::write_file(&file, "x");
     let mut policy = Policy::default();
     policy.audit.dir = file.display().to_string();
-    let entry = AuditEntry::new("/tmp", "s", "Bash", "ls", Decision::Allow, Source::Rule, None, "ok", 0);
+    let entry = AuditEntry::new(
+        "/tmp",
+        "s",
+        "Bash",
+        "ls",
+        Decision::Allow,
+        Source::Rule,
+        None,
+        "ok",
+        0,
+    );
     assert!(append_entry(&policy, &entry).is_err());
 }
 

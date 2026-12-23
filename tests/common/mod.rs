@@ -41,7 +41,12 @@ pub struct BinOutput {
     pub stderr: String,
 }
 
-pub fn run_bin(args: &[&str], stdin: Option<&str>, envs: &[(&str, &str)], cwd: Option<&Path>) -> BinOutput {
+pub fn run_bin(
+    args: &[&str],
+    stdin: Option<&str>,
+    envs: &[(&str, &str)],
+    cwd: Option<&Path>,
+) -> BinOutput {
     let mut cmd = Command::new(bin());
     cmd.args(args);
     cmd.env("CMD_GUARD_POLICY", "");

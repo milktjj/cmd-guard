@@ -27,11 +27,13 @@ pub enum ScriptLang {
 pub struct ScriptAnalysis {
     pub os_harm: Option<String>,
     pub privacy: Option<String>,
+    /// 脚本同时包含网络请求与凭据/隐私读取或密钥字面量时的疑似外发信号。
+    pub exfil: Option<String>,
 }
 
 impl ScriptAnalysis {
     pub fn clean(&self) -> bool {
-        self.os_harm.is_none() && self.privacy.is_none()
+        self.os_harm.is_none() && self.privacy.is_none() && self.exfil.is_none()
     }
 }
 
@@ -40,9 +42,7 @@ pub fn detect_script_lang(cmd: &str) -> Option<ScriptLang> {
     let base = command_basename(cmd);
     let suffix_numeric = |rest: &str| {
         !rest.is_empty()
-            && rest
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '.')
+            && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
             && !rest.starts_with('.')
             && !rest.ends_with('.')
     };
@@ -219,7 +219,9 @@ fn lex_script(lang: ScriptLang, code: &str) -> Vec<Tok> {
     while i < len {
         let c = chars[i];
         if c == '\n' {
-            out.push(Tok { kind: Kind::Newline });
+            out.push(Tok {
+                kind: Kind::Newline,
+            });
             i += 1;
             continue;
         }
@@ -265,8 +267,7 @@ fn lex_script(lang: ScriptLang, code: &str) -> Vec<Tok> {
         // 字符串
         if c == '\''
             || c == '"'
-            || (c == '`'
-                && matches!(lang, ScriptLang::Perl | ScriptLang::Ruby | ScriptLang::Php))
+            || (c == '`' && matches!(lang, ScriptLang::Perl | ScriptLang::Ruby | ScriptLang::Php))
         {
             let quote = c;
             let backtick = quote == '`';
@@ -600,6 +601,7 @@ fn shell_string_privacy(cmd: &str) -> Option<String> {
 struct Analyzer {
     os_harm: Option<String>,
     privacy: Option<String>,
+    exfil: Option<String>,
 }
 
 impl Analyzer {
@@ -611,6 +613,11 @@ impl Analyzer {
     fn set_privacy(&mut self, reason: String) {
         if self.privacy.is_none() {
             self.privacy = Some(reason);
+        }
+    }
+    fn set_exfil(&mut self, reason: String) {
+        if self.exfil.is_none() {
+            self.exfil = Some(reason);
         }
     }
 }
@@ -712,16 +719,12 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
                         Kind::Punct('.') => {
                             if let Some(Kind::Ident(m)) = toks.get(j + 1).map(|t| &t.kind) {
                                 if matches!(m.as_str(), "get" | "pop" | "setdefault") {
-                                    if toks
-                                        .get(j + 2)
-                                        .is_some_and(|t| t.kind == Kind::Punct('('))
-                                    {
+                                    if toks.get(j + 2).is_some_and(|t| t.kind == Kind::Punct('(')) {
                                         let (_, key) = keyword_arg_key(toks, j + 2);
                                         if let Some(k) = key {
-                                            if let Some(r) = secret_env_reason(
-                                                &k,
-                                                &format!("os.environ.{}", m),
-                                            ) {
+                                            if let Some(r) =
+                                                secret_env_reason(&k, &format!("os.environ.{}", m))
+                                            {
                                                 return Some(r);
                                             }
                                         }
@@ -739,9 +742,7 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
                         }
                         _ => {
                             // `"HOME" in os.environ` 只判断键是否存在，不读值
-                            if i >= 3
-                                && matches!(&toks[i - 3].kind, Kind::Ident(p) if p == "in")
-                            {
+                            if i >= 3 && matches!(&toks[i - 3].kind, Kind::Ident(p) if p == "in") {
                                 continue;
                             }
                             return Some(whole_env_reason("os.environ"));
@@ -752,9 +753,7 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
                     && i >= 2
                     && toks[i - 1].kind == Kind::Punct('.')
                     && matches!(&toks[i - 2].kind, Kind::Ident(p) if p == "os")
-                    && toks
-                        .get(i + 1)
-                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                    && toks.get(i + 1).is_some_and(|t| t.kind == Kind::Punct('('))
                 {
                     let (_, key) = keyword_arg_key(toks, i + 1);
                     if let Some(k) = key {
@@ -798,10 +797,7 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
             ScriptLang::Perl => {
                 if id == "ENV" {
                     if i >= 1 && toks[i - 1].kind == Kind::Punct('$') {
-                        if toks
-                            .get(i + 1)
-                            .is_some_and(|t| t.kind == Kind::Punct('{'))
-                        {
+                        if toks.get(i + 1).is_some_and(|t| t.kind == Kind::Punct('{')) {
                             if let Some(close) = find_matching(toks, i + 1) {
                                 let slice: Vec<&Tok> = toks[i + 2..close].iter().collect();
                                 if let Some(key) = env_key_from_tokens(&slice) {
@@ -839,9 +835,7 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
                         Kind::Punct('.') => {
                             if let Some(Kind::Ident(m)) = toks.get(j + 1).map(|t| &t.kind) {
                                 if matches!(m.as_str(), "fetch" | "values_at")
-                                    && toks
-                                        .get(j + 2)
-                                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                                    && toks.get(j + 2).is_some_and(|t| t.kind == Kind::Punct('('))
                                 {
                                     if let Some(close) = find_matching(toks, j + 2) {
                                         for arg in split_call_args(toks, j + 2, close) {
@@ -887,9 +881,7 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
             ScriptLang::Php => {
                 if id == "getenv"
                     && (i == 0 || toks[i - 1].kind != Kind::Punct('.'))
-                    && toks
-                        .get(i + 1)
-                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                    && toks.get(i + 1).is_some_and(|t| t.kind == Kind::Punct('('))
                 {
                     let (present, key) = keyword_arg_key(toks, i + 1);
                     if present && key.is_none() {
@@ -906,10 +898,7 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
                     && toks[i - 1].kind == Kind::Punct('$')
                 {
                     let j = i + 1;
-                    if toks
-                        .get(j)
-                        .is_some_and(|t| t.kind == Kind::Punct('['))
-                    {
+                    if toks.get(j).is_some_and(|t| t.kind == Kind::Punct('[')) {
                         if let Some(key) = bracket_key(toks, j) {
                             if let Some(r) = secret_env_reason(&key, &format!("${}", id)) {
                                 return Some(r);
@@ -925,9 +914,7 @@ fn analyze_env_access(lang: ScriptLang, toks: &[Tok]) -> Option<String> {
                     && i >= 2
                     && toks[i - 1].kind == Kind::Punct('.')
                     && matches!(&toks[i - 2].kind, Kind::Ident(p) if p == "os")
-                    && toks
-                        .get(i + 1)
-                        .is_some_and(|t| t.kind == Kind::Punct('('))
+                    && toks.get(i + 1).is_some_and(|t| t.kind == Kind::Punct('('))
                 {
                     let (_, key) = keyword_arg_key(toks, i + 1);
                     if let Some(k) = key {
@@ -1042,7 +1029,42 @@ fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
     let mut an = Analyzer {
         os_harm: None,
         privacy: None,
+        exfil: None,
     };
+    let has_network = toks.iter().any(|t| match &t.kind {
+        Kind::Str(s) => s.contains("http://") || s.contains("https://"),
+        Kind::ExecStr(cmd) => {
+            let lower = cmd.to_ascii_lowercase();
+            lower.contains("curl ") || lower.contains("wget ") || lower.contains("http")
+        }
+        Kind::Ident(n) => matches!(
+            n.as_str(),
+            "requests"
+                | "urllib"
+                | "urllib2"
+                | "urllib3"
+                | "httpx"
+                | "aiohttp"
+                | "socket"
+                | "axios"
+                | "fetch"
+                | "urlopen"
+                | "XMLHttpRequest"
+                | "Net"
+                | "HTTP"
+                | "LWP"
+                | "curl"
+                | "wget"
+                | "file_get_contents"
+                | "fsockopen"
+        ),
+        _ => false,
+    });
+    let has_secret_literal = toks.iter().any(|t| match &t.kind {
+        Kind::Str(s) => token_literal_re().is_match(s),
+        Kind::ExecStr(s) => token_literal_re().is_match(s),
+        _ => false,
+    });
     if let Some(reason) = analyze_env_access(lang, toks) {
         an.set_privacy(reason);
     }
@@ -1098,10 +1120,8 @@ fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
                 let mut k = 0usize;
                 while k < rhs.len() {
                     if let Kind::Ident(fname) = &rhs[k].kind {
-                        if matches!(
-                            fname.as_str(),
-                            "Path" | "PurePath" | "expanduser" | "join"
-                        ) && k + 1 < rhs.len()
+                        if matches!(fname.as_str(), "Path" | "PurePath" | "expanduser" | "join")
+                            && k + 1 < rhs.len()
                             && rhs[k + 1].kind == Kind::Punct('(')
                         {
                             if let Some(close) = find_matching_tok_slice(&rhs, k + 1) {
@@ -1117,7 +1137,10 @@ fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
                     vals = join_string_literals(&rhs);
                 }
                 // Path.home() / ".claude" / "settings.json" 之类的 home 链
-                if rhs.iter().any(|t| matches!(&t.kind, Kind::Ident(n) if n == "home")) {
+                if rhs
+                    .iter()
+                    .any(|t| matches!(&t.kind, Kind::Ident(n) if n == "home"))
+                {
                     let lit: Vec<String> = rhs
                         .iter()
                         .filter_map(|t| match &t.kind {
@@ -1302,7 +1325,8 @@ fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
         // 4) 读取调用 open / fs.readFileSync / file_get_contents / fopen / read_text 等
         let is_read_call = matches!(
             name,
-            "open"
+            "connect"
+                | "open"
                 | "readFileSync"
                 | "readFile"
                 | "file_get_contents"
@@ -1335,11 +1359,13 @@ fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
                     }
                 }
                 // read_text 等方法没有参数时，检查紧邻前的 `obj.read_text` 接收者
-                if strings.is_empty() && matches!(name, "read_text" | "read_bytes" | "readlines") {
-                    if idx >= 2 && toks[idx - 1].kind == Kind::Punct('.') {
-                        if let Kind::Ident(obj) = &toks[idx - 2].kind {
-                            strings.extend(resolve_var(obj));
-                        }
+                if strings.is_empty()
+                    && matches!(name, "read_text" | "read_bytes" | "readlines")
+                    && idx >= 2
+                    && toks[idx - 1].kind == Kind::Punct('.')
+                {
+                    if let Kind::Ident(obj) = &toks[idx - 2].kind {
+                        strings.extend(resolve_var(obj));
                     }
                 }
                 // 直接链式调用：Path.home().joinpath(".ssh/id_rsa").read_text()
@@ -1375,9 +1401,21 @@ fn analyze_tokens(lang: ScriptLang, toks: &[Tok]) -> ScriptAnalysis {
         }
     }
 
+    if has_network {
+        if let Some(privacy) = &an.privacy {
+            an.set_exfil(format!(
+                "脚本包含网络请求且读取凭据/隐私数据（疑似外发）: {}",
+                privacy
+            ));
+        } else if has_secret_literal {
+            an.set_exfil("脚本同时包含网络请求与密钥字面量，疑似外传凭据".to_string());
+        }
+    }
+
     ScriptAnalysis {
         os_harm: an.os_harm,
         privacy: an.privacy,
+        exfil: an.exfil,
     }
 }
 
@@ -1397,6 +1435,9 @@ pub fn analyze_segment_script(seg: &Segment, lang: ScriptLang, cwd: &Path) -> Sc
         }
         if combined.privacy.is_none() {
             combined.privacy = a.privacy;
+        }
+        if combined.exfil.is_none() {
+            combined.exfil = a.exfil;
         }
     }
     combined

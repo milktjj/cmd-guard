@@ -421,8 +421,7 @@ impl Scanner {
                                     '"' => {
                                         quoted = true;
                                         self.i += 1;
-                                        while self.i < self.chars.len()
-                                            && self.chars[self.i] != '"'
+                                        while self.i < self.chars.len() && self.chars[self.i] != '"'
                                         {
                                             if self.chars[self.i] == '\\'
                                                 && self.i + 1 < self.chars.len()
@@ -511,7 +510,11 @@ impl Scanner {
                 missing.join(", ")
             ));
         }
-        (toks, std::mem::take(&mut self.nested), std::mem::take(&mut self.heredocs))
+        (
+            toks,
+            std::mem::take(&mut self.nested),
+            std::mem::take(&mut self.heredocs),
+        )
     }
 
     /// 未加引号的 heredoc 在 shell 中会做 `$()` / 反引号展开；抽出其中的嵌套脚本。
@@ -546,10 +549,8 @@ impl Scanner {
         let mut body = String::new();
         loop {
             if self.i >= self.chars.len() {
-                self.errors.push(format!(
-                    "未闭合的 heredoc（缺少结束标记 {}）",
-                    spec.delim
-                ));
+                self.errors
+                    .push(format!("未闭合的 heredoc（缺少结束标记 {}）", spec.delim));
                 self.excluded_ranges.push((range_start, self.i));
                 return body;
             }
@@ -580,10 +581,8 @@ impl Scanner {
                 self.i = j + 1;
             } else {
                 self.i = j;
-                self.errors.push(format!(
-                    "未闭合的 heredoc（缺少结束标记 {}）",
-                    spec.delim
-                ));
+                self.errors
+                    .push(format!("未闭合的 heredoc（缺少结束标记 {}）", spec.delim));
                 self.excluded_ranges.push((range_start, self.i));
                 return body;
             }
@@ -616,7 +615,9 @@ impl Scanner {
                 }
             }
             '>' => {
-                if self.peek(0) == Some('>') || self.peek(0) == Some('|') || self.peek(0) == Some('&')
+                if self.peek(0) == Some('>')
+                    || self.peek(0) == Some('|')
+                    || self.peek(0) == Some('&')
                 {
                     op.push(self.chars[self.i]);
                     self.i += 1;
@@ -799,7 +800,7 @@ impl Scanner {
 
     fn consume_dollar_paren(&mut self, out: &mut String) {
         let start = self.i; // points at '$'
-        // 算术展开 $((...))
+                            // 算术展开 $((...))
         if self.peek(2) == Some('(') {
             self.i += 3;
             let mut depth = 2usize; // (( opened
@@ -1085,11 +1086,7 @@ fn split_tokens(toks: Vec<Tok>) -> (Vec<RawSegment>, Vec<String>) {
                     &mut cur_sep,
                     &mut out,
                 );
-                let mapped = match sep {
-                    Separator::Group => Separator::Group,
-                    other => other,
-                };
-                cur_sep = mapped;
+                cur_sep = sep;
             }
         }
     }
@@ -1151,7 +1148,22 @@ fn unwrap_argv(raw: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
             "sudo" | "doas" => {
                 wrappers.push(base);
                 i += 1;
-                i = skip_options(raw, i, &["-u", "-g", "-p", "-C", "-D", "-r", "-t", "-T", "-U", "-h"], &["--user", "--group", "--prompt", "--chdir", "--role", "--type", "--host", "--other-user", "--close-from"]);
+                i = skip_options(
+                    raw,
+                    i,
+                    &["-u", "-g", "-p", "-C", "-D", "-r", "-t", "-T", "-U", "-h"],
+                    &[
+                        "--user",
+                        "--group",
+                        "--prompt",
+                        "--chdir",
+                        "--role",
+                        "--type",
+                        "--host",
+                        "--other-user",
+                        "--close-from",
+                    ],
+                );
             }
             "env" => {
                 wrappers.push(base);
@@ -1163,18 +1175,24 @@ fn unwrap_argv(raw: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
                         i += 1;
                         break;
                     }
-                    if a == "-i" || a == "--ignore-environment" || a == "-0" || a == "--null" || a == "-v" || a == "--debug" {
+                    if a == "-i"
+                        || a == "--ignore-environment"
+                        || a == "-0"
+                        || a == "--null"
+                        || a == "-v"
+                        || a == "--debug"
+                    {
                         i += 1;
-                    } else if a == "-u" || a == "--unset" || a == "-C" || a == "--chdir" /* value */ {
+                    } else if a == "-u" || a == "--unset" || a == "-C" || a == "--chdir"
+                    /* value */
+                    {
                         i += if i + 1 < raw.len() { 2 } else { 1 };
                     } else if a.starts_with("--unset=") || a.starts_with("--chdir=") {
                         i += 1;
                     } else if a == "-S" || a == "--split-string" {
                         // 简化：吞掉其后的字符串参数，不展开 split
                         i += if i + 1 < raw.len() { 2 } else { 1 };
-                    } else if a.starts_with("--split-string=") {
-                        i += 1;
-                    } else if a.starts_with('-') {
+                    } else if a.starts_with("--split-string=") || a.starts_with('-') {
                         i += 1;
                     } else if is_assignment(a) {
                         envs.push(a.clone());
@@ -1197,10 +1215,24 @@ fn unwrap_argv(raw: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
                         i += 1;
                         break;
                     }
-                    if a == "-I" || a == "-n" || a == "-P" || a == "-L" || a == "-d" || a == "-E"
-                        || a == "-s" || a == "-a" || a == "-e" || a == "--replace" || a == "--max-args"
-                        || a == "--max-procs" || a == "--delimiter" || a == "--eof" || a == "--max-chars"
-                        || a == "--max-lines" || a == "--arg-file" || a == "--process-slot-var"
+                    if a == "-I"
+                        || a == "-n"
+                        || a == "-P"
+                        || a == "-L"
+                        || a == "-d"
+                        || a == "-E"
+                        || a == "-s"
+                        || a == "-a"
+                        || a == "-e"
+                        || a == "--replace"
+                        || a == "--max-args"
+                        || a == "--max-procs"
+                        || a == "--delimiter"
+                        || a == "--eof"
+                        || a == "--max-chars"
+                        || a == "--max-lines"
+                        || a == "--arg-file"
+                        || a == "--process-slot-var"
                     {
                         i += if i + 1 < raw.len() { 2 } else { 1 };
                     } else if a.starts_with('-') {
@@ -1351,7 +1383,12 @@ fn is_timeout_duration(s: &str) -> bool {
     }
 }
 
-fn skip_options(raw: &[String], mut i: usize, with_value: &[&str], long_with_value: &[&str]) -> usize {
+fn skip_options(
+    raw: &[String],
+    mut i: usize,
+    with_value: &[&str],
+    long_with_value: &[&str],
+) -> usize {
     while i < raw.len() {
         let a = &raw[i];
         if a == "--" {

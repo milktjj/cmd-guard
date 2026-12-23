@@ -79,14 +79,19 @@ fn invalid_toml_and_invalid_decision_are_errors() {
 
 #[test]
 fn default_decision_allow_is_valid() {
-    let p = Policy::from_toml_str("[defaults]\ndecision = \"allow\"\nllm_review = false\n").unwrap();
+    let p =
+        Policy::from_toml_str("[defaults]\ndecision = \"allow\"\nllm_review = false\n").unwrap();
     assert_eq!(p.defaults.decision, Decision::Allow);
     assert_eq!(p.default_decision(), Decision::Allow);
     let v = eval_with("mystery-bin --flag", &p);
     assert_eq!(v.decision, Decision::Allow);
     assert_eq!(v.source, Source::Default);
     let report = lint_policy(&p, None);
-    assert!(report.errors.is_empty(), "lint should accept defaults.decision = allow: {:?}", report.errors);
+    assert!(
+        report.errors.is_empty(),
+        "lint should accept defaults.decision = allow: {:?}",
+        report.errors
+    );
 }
 
 #[test]
@@ -157,7 +162,11 @@ patterns = [{ id = "custom.allow_rm", pattern = "^rm\\s+-rf\\s+/$", reason = "�
 "#;
     let p2 = Policy::from_toml_str(toml2).unwrap();
     let v = eval_with("rm -rf /", &p2);
-    assert_eq!(v.decision, Decision::Deny, "deny 必须一票否决，不能被 allow pattern 放行");
+    assert_eq!(
+        v.decision,
+        Decision::Deny,
+        "deny 必须一票否决，不能被 allow pattern 放行"
+    );
     assert_eq!(v.rule.as_deref(), Some("deny.rm_rf_root"));
 }
 
@@ -192,7 +201,13 @@ fn invalid_custom_regex_fails_safe() {
     let v = eval_with("ls", &p);
     assert_eq!(v.decision, Decision::Ask);
     assert_eq!(v.source, Source::Failsafe);
-    assert!(v.reason.contains("fail-safe") || v.reason.contains("fail_safe") || v.reason.contains("正则"), "{}", v.reason);
+    assert!(
+        v.reason.contains("fail-safe")
+            || v.reason.contains("fail_safe")
+            || v.reason.contains("正则"),
+        "{}",
+        v.reason
+    );
 }
 
 #[test]
@@ -202,7 +217,11 @@ fn lint_clean_policy_has_no_errors() {
     assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
     let repo_policy = Policy::from_toml_str(include_str!("../policy.toml")).unwrap();
     let r2 = lint_policy(&repo_policy, None);
-    assert!(r2.errors.is_empty(), "repo policy.toml errors: {:?}", r2.errors);
+    assert!(
+        r2.errors.is_empty(),
+        "repo policy.toml errors: {:?}",
+        r2.errors
+    );
 }
 
 #[test]
@@ -218,7 +237,11 @@ patterns = [{ id = "dup.id", pattern = "bar", reason = "y" }]
     )
     .unwrap();
     let r = lint_policy(&p, None);
-    assert!(r.errors.iter().any(|e| e.contains("id 冲突")), "{:?}", r.errors);
+    assert!(
+        r.errors.iter().any(|e| e.contains("id 冲突")),
+        "{:?}",
+        r.errors
+    );
 
     // 同 pattern
     let p = Policy::from_toml_str(
@@ -231,7 +254,11 @@ patterns = [{ id = "a1", pattern = "^foo$", reason = "y" }]
     )
     .unwrap();
     let r = lint_policy(&p, None);
-    assert!(r.errors.iter().any(|e| e.contains("相同")), "{:?}", r.errors);
+    assert!(
+        r.errors.iter().any(|e| e.contains("相同")),
+        "{:?}",
+        r.errors
+    );
 
     // allow 过宽匹配 deny pattern
     let p = Policy::from_toml_str(
@@ -244,7 +271,11 @@ patterns = [{ id = "a1", pattern = ".*", reason = "y" }]
     )
     .unwrap();
     let r = lint_policy(&p, None);
-    assert!(r.errors.iter().any(|e| e.contains("冲突")), "{:?}", r.errors);
+    assert!(
+        r.errors.iter().any(|e| e.contains("冲突")),
+        "{:?}",
+        r.errors
+    );
 
     // allow 放行已知危险命令
     let p = Policy::from_toml_str(
@@ -255,7 +286,11 @@ patterns = [{ id = "a1", pattern = "rm -rf /", reason = "y" }]
     )
     .unwrap();
     let r = lint_policy(&p, None);
-    assert!(r.errors.iter().any(|e| e.contains("危险命令")), "{:?}", r.errors);
+    assert!(
+        r.errors.iter().any(|e| e.contains("危险命令")),
+        "{:?}",
+        r.errors
+    );
 
     // deny 命中已知安全命令：warning
     let p = Policy::from_toml_str(
@@ -267,7 +302,11 @@ patterns = [{ id = "d1", pattern = "^ls$", reason = "x" }]
     .unwrap();
     let r = lint_policy(&p, None);
     assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert!(r.warnings.iter().any(|w| w.contains("只读命令")), "{:?}", r.warnings);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("只读命令")),
+        "{:?}",
+        r.warnings
+    );
 }
 
 #[test]
@@ -283,8 +322,16 @@ patterns = [
     )
     .unwrap();
     let r = lint_policy(&p, None);
-    assert!(r.errors.iter().any(|e| e.contains("正则非法")), "{:?}", r.errors);
-    assert!(r.errors.iter().any(|e| e.contains("重复")), "{:?}", r.errors);
+    assert!(
+        r.errors.iter().any(|e| e.contains("正则非法")),
+        "{:?}",
+        r.errors
+    );
+    assert!(
+        r.errors.iter().any(|e| e.contains("重复")),
+        "{:?}",
+        r.errors
+    );
 
     let p = Policy::from_toml_str(
         r#"
@@ -302,12 +349,36 @@ disabled = ["no.such.rule"]
     )
     .unwrap();
     let r = lint_policy(&p, None);
-    assert!(r.errors.iter().any(|e| e.contains("base_url")), "{:?}", r.errors);
-    assert!(r.errors.iter().any(|e| e.contains("model")), "{:?}", r.errors);
-    assert!(r.errors.iter().any(|e| e.contains("api_style")), "{:?}", r.errors);
-    assert!(r.warnings.iter().any(|w| w.contains("timeout_ms")), "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.contains("no.such.rule")), "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.contains("NONEXISTENT_KEY_XYZ")), "{:?}", r.warnings);
+    assert!(
+        r.errors.iter().any(|e| e.contains("base_url")),
+        "{:?}",
+        r.errors
+    );
+    assert!(
+        r.errors.iter().any(|e| e.contains("model")),
+        "{:?}",
+        r.errors
+    );
+    assert!(
+        r.errors.iter().any(|e| e.contains("api_style")),
+        "{:?}",
+        r.errors
+    );
+    assert!(
+        r.warnings.iter().any(|w| w.contains("timeout_ms")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings.iter().any(|w| w.contains("no.such.rule")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings.iter().any(|w| w.contains("NONEXISTENT_KEY_XYZ")),
+        "{:?}",
+        r.warnings
+    );
 }
 
 #[test]
@@ -365,7 +436,11 @@ fn lint_validates_effort_values() {
     .unwrap();
     let r = lint_policy(&p, None);
     assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert!(r.warnings.iter().any(|w| w.contains("effort")), "{:?}", r.warnings);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("effort")),
+        "{:?}",
+        r.warnings
+    );
 }
 
 #[test]
@@ -392,4 +467,104 @@ fn defaults_allow_in_git_project_parsing_and_toggle() {
 
     let r = lint_policy(&on, None);
     assert!(r.errors.is_empty(), "{:?}", r.errors);
+}
+
+#[test]
+fn guardian_section_defaults_and_overrides() {
+    let p = Policy::from_toml_str("").unwrap();
+    assert!(p.guardian.enabled);
+    assert_eq!(p.guardian.security_policy, "");
+    assert_eq!(p.guardian.deny_threshold_basis_points, 9000);
+    assert_eq!(p.guardian.max_prompt_chars, 16000);
+    for host in [
+        "amr-link.open-design.ai",
+        "api.deepseek.com",
+        "api.minimaxi.com",
+        "agent.minimax.cn",
+        "models.sjtu.edu.cn",
+        "localhost",
+        "127.0.0.1",
+    ] {
+        assert!(
+            p.guardian.trusted_hosts.iter().any(|h| h == host),
+            "默认 trusted_hosts 缺少 {}: {:?}",
+            host,
+            p.guardian.trusted_hosts
+        );
+    }
+
+    // 部分字段的 [guardian] 仍继承其余默认值
+    let partial = Policy::from_toml_str("[guardian]\nenabled = false\n").unwrap();
+    assert!(!partial.guardian.enabled);
+    assert_eq!(partial.guardian.deny_threshold_basis_points, 9000);
+    assert!(!partial.guardian.trusted_hosts.is_empty());
+
+    let q = Policy::from_toml_str(
+        r#"
+[guardian]
+enabled = false
+security_policy = "CUSTOM POLICY"
+trusted_hosts = ["example.com", "localhost"]
+deny_threshold_basis_points = 7500
+max_prompt_chars = 4000
+"#,
+    )
+    .unwrap();
+    assert!(!q.guardian.enabled);
+    assert_eq!(q.guardian.security_policy, "CUSTOM POLICY");
+    assert_eq!(q.guardian.trusted_hosts, vec!["example.com", "localhost"]);
+    assert_eq!(q.guardian.deny_threshold_basis_points, 7500);
+    assert_eq!(q.guardian.max_prompt_chars, 4000);
+}
+
+#[test]
+fn guardian_lint_validates_fields() {
+    let bad = Policy::from_toml_str(
+        "[defaults]\nllm_review = false\n[guardian]\ndeny_threshold_basis_points = 10001\ntrusted_hosts = []\n",
+    )
+    .unwrap();
+    let r = lint_policy(&bad, None);
+    assert!(!r.ok(), "{:?}", r);
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| e.contains("deny_threshold_basis_points")),
+        "{:?}",
+        r.errors
+    );
+    assert!(
+        r.errors.iter().any(|e| e.contains("trusted_hosts")),
+        "{:?}",
+        r.errors
+    );
+
+    let warn = Policy::from_toml_str(
+        "[guardian]\ntrusted_hosts = [\"https://example.com/x\"]\nmax_prompt_chars = 100\n[defaults]\nllm_review = false\n",
+    )
+    .unwrap();
+    let r = lint_policy(&warn, None);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("trusted_hosts")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings.iter().any(|w| w.contains("max_prompt_chars")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("Guardian 不会调用模型")),
+        "{:?}",
+        r.warnings
+    );
+
+    // 仓库自带 policy.toml 应 lint 通过
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+    let (rp, path) = load_policy(Some(&root)).unwrap();
+    let report = lint_policy(&rp, path.as_deref());
+    assert!(report.ok(), "根 policy.toml lint 失败: {:?}", report.errors);
 }

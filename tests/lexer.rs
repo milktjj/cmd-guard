@@ -26,20 +26,29 @@ fn pipe_is_its_own_separator() {
 fn quotes_and_escapes_are_removed() {
     let p = parse(r#"echo "hello world" 'a b' foo\ bar"#);
     assert!(p.errors.is_empty());
-    assert_eq!(p.segments[0].argv, vec!["echo", "hello world", "a b", "foo bar"]);
+    assert_eq!(
+        p.segments[0].argv,
+        vec!["echo", "hello world", "a b", "foo bar"]
+    );
 }
 
 #[test]
 fn command_substitution_extracts_nested_segment() {
     let p = parse("echo $(rm -rf ~)");
     assert!(p.errors.is_empty());
-    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["rm", "-rf", "~"]));
+    assert!(p
+        .segments
+        .iter()
+        .any(|s| s.nested && s.argv == vec!["rm", "-rf", "~"]));
 }
 
 #[test]
 fn backtick_and_process_substitution_nested() {
     let p = parse("echo `ls -la`");
-    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["ls", "-la"]));
+    assert!(p
+        .segments
+        .iter()
+        .any(|s| s.nested && s.argv == vec!["ls", "-la"]));
 
     let p = parse("diff <(ls a) <(ls b)");
     assert!(p.errors.is_empty());
@@ -52,7 +61,10 @@ fn backtick_and_process_substitution_nested() {
 #[test]
 fn nested_substitution_inside_double_quotes() {
     let p = parse(r#"bash -c "$(rm -rf /)""#);
-    assert!(p.segments.iter().any(|s| s.nested && s.argv.starts_with(&["rm".to_string()])));
+    assert!(p
+        .segments
+        .iter()
+        .any(|s| s.nested && s.argv.starts_with(&["rm".to_string()])));
 }
 
 #[test]
@@ -61,7 +73,11 @@ fn redirects_are_captured() {
     assert!(p.errors.is_empty());
     let seg = &p.segments[0];
     assert_eq!(seg.argv, vec!["echo", "hi"]);
-    let ops: Vec<(&str, &str)> = seg.redirects.iter().map(|r| (r.op.as_str(), r.target.as_str())).collect();
+    let ops: Vec<(&str, &str)> = seg
+        .redirects
+        .iter()
+        .map(|r| (r.op.as_str(), r.target.as_str()))
+        .collect();
     assert!(ops.contains(&(">>", "~/.ssh/authorized_keys")));
     assert!(ops.contains(&("2>&", "1")));
     assert!(ops.contains(&("<", "input.txt")));
@@ -84,15 +100,27 @@ fn wrappers_are_unwrapped() {
 #[test]
 fn shell_dash_c_and_eval_extract_nested() {
     let p = parse("bash -lc 'rm -rf /'");
-    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]));
+    assert!(p
+        .segments
+        .iter()
+        .any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]));
 
     let p = parse(r#"eval "rm -rf ~""#);
-    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["rm", "-rf", "~"]));
+    assert!(p
+        .segments
+        .iter()
+        .any(|s| s.nested && s.argv == vec!["rm", "-rf", "~"]));
 }
 
 #[test]
 fn unclosed_quotes_and_subst_are_errors_not_panics() {
-    for bad in ["echo \"unclosed", "echo 'unclosed", "echo $(ls", "echo `ls", "cat <(ls"] {
+    for bad in [
+        "echo \"unclosed",
+        "echo 'unclosed",
+        "echo $(ls",
+        "echo `ls",
+        "cat <(ls",
+    ] {
         let p = parse(bad);
         assert!(!p.errors.is_empty(), "expected parse error for {:?}", bad);
     }
@@ -137,7 +165,11 @@ fn heredoc_inside_command_substitution_has_no_parse_error() {
     let cmd = "git commit -m \"$(cat <<'EOF'\nfix(llm): disable thinking\n\nCo-Authored-By: Claude Code <noreply@anthropic.com>\nEOF\n)\"";
     let p = parse(cmd);
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    let seg = p.segments.iter().find(|s| s.argv.first().map(|x| x.as_str()) == Some("git")).unwrap();
+    let seg = p
+        .segments
+        .iter()
+        .find(|s| s.argv.first().map(|x| x.as_str()) == Some("git"))
+        .unwrap();
     assert_eq!(seg.argv[0], "git");
 }
 
@@ -146,7 +178,9 @@ fn heredoc_piped_to_shell_is_nested_parsed() {
     let p = parse("cat <<'EOF' | sh\nrm -rf /\nEOF");
     assert!(p.errors.is_empty(), "{:?}", p.errors);
     assert!(
-        p.segments.iter().any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]),
+        p.segments
+            .iter()
+            .any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]),
         "{:?}",
         p.segments
     );
@@ -161,8 +195,16 @@ fn control_structure_body_segments_are_stripped() {
 
     let p = parse("if true; then rm -rf /; fi");
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    assert!(p.segments.iter().any(|s| s.argv == vec!["rm", "-rf", "/"]), "{:?}", p.segments);
-    assert!(p.segments.iter().any(|s| s.argv == vec!["true"]), "{:?}", p.segments);
+    assert!(
+        p.segments.iter().any(|s| s.argv == vec!["rm", "-rf", "/"]),
+        "{:?}",
+        p.segments
+    );
+    assert!(
+        p.segments.iter().any(|s| s.argv == vec!["true"]),
+        "{:?}",
+        p.segments
+    );
 
     // 关键字只在段首生效
     let p = parse("grep for file");
@@ -174,29 +216,56 @@ fn control_structure_body_segments_are_stripped() {
 fn heredoc_body_is_not_split_into_segments() {
     let p = parse("cat > /tmp/x.txt <<'EOF'\nhello\nEOF\ncat /tmp/x.txt");
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    assert!(!p.segments.iter().any(|s| s.argv.first().map(|x| x.as_str()) == Some("hello")));
-    assert!(!p.segments.iter().any(|s| s.argv.first().map(|x| x.as_str()) == Some("EOF")));
+    assert!(!p
+        .segments
+        .iter()
+        .any(|s| s.argv.first().map(|x| x.as_str()) == Some("hello")));
+    assert!(!p
+        .segments
+        .iter()
+        .any(|s| s.argv.first().map(|x| x.as_str()) == Some("EOF")));
     let cat = &p.segments[0];
     assert_eq!(cat.argv, vec!["cat"]);
-    assert!(cat.redirects.iter().any(|r| r.op == "<<" && r.target == "EOF"));
+    assert!(cat
+        .redirects
+        .iter()
+        .any(|r| r.op == "<<" && r.target == "EOF"));
 }
 
 #[test]
 fn unquoted_heredoc_extracts_command_substitution() {
     let p = parse("cat <<EOF\n$(rm -rf /)\nEOF");
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]), "{:?}", p.segments);
+    assert!(
+        p.segments
+            .iter()
+            .any(|s| s.nested && s.argv == vec!["rm", "-rf", "/"]),
+        "{:?}",
+        p.segments
+    );
     // 引号界定符不展开
     let p = parse("cat <<'EOF'\n$(rm -rf /)\nEOF");
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    assert!(!p.segments.iter().any(|s| s.nested && s.argv.starts_with(&["rm".to_string()])), "{:?}", p.segments);
+    assert!(
+        !p.segments
+            .iter()
+            .any(|s| s.nested && s.argv.starts_with(&["rm".to_string()])),
+        "{:?}",
+        p.segments
+    );
 }
 
 #[test]
 fn heredoc_dash_strips_tabs_and_allows_shell_stdin() {
     let p = parse("sh <<-EOF\n\tls -la\n\tEOF");
     assert!(p.errors.is_empty(), "{:?}", p.errors);
-    assert!(p.segments.iter().any(|s| s.nested && s.argv == vec!["ls", "-la"]), "{:?}", p.segments);
+    assert!(
+        p.segments
+            .iter()
+            .any(|s| s.nested && s.argv == vec!["ls", "-la"]),
+        "{:?}",
+        p.segments
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! 追加 JSONL 审计日志（按 UTC 日期轮转、写失败不阻塞主流程、敏感信息打码）。
 
 use crate::decision::{Decision, Source};
+use crate::guardian::{RiskLevel, UserAuthorization};
 use crate::rules::Policy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -22,9 +23,16 @@ pub struct AuditEntry {
     pub rule: Option<String>,
     pub reason: String,
     pub elapsed_ms: u64,
+    /// Guardian 风险分级（可选；旧审计记录无此字段，保持向后兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<RiskLevel>,
+    /// Guardian 用户授权评分（可选；向后兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_authorization: Option<UserAuthorization>,
 }
 
 impl AuditEntry {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cwd: impl Into<String>,
         session_id: impl Into<String>,
@@ -47,7 +55,20 @@ impl AuditEntry {
             rule,
             reason: mask_sensitive(&truncate_chars(reason, 1000)),
             elapsed_ms,
+            risk_level: None,
+            user_authorization: None,
         }
+    }
+
+    /// 附加 Guardian 分级信息（不改变命令/理由的打码策略）。
+    pub fn with_guardian_assessment(
+        mut self,
+        risk_level: Option<RiskLevel>,
+        user_authorization: Option<UserAuthorization>,
+    ) -> Self {
+        self.risk_level = risk_level;
+        self.user_authorization = user_authorization;
+        self
     }
 }
 
